@@ -3345,14 +3345,15 @@ function createDriveForSpeedCollisionSources(root) {
           continue;
         }
         const chunks=!obstacleMaterial&&Math.abs(normal.y)>0.72?ceilingChunks:wallChunks;
-        let vertices=chunks.get(key); if(!vertices)chunks.set(key,vertices=[]);
+        const chunkKey=chunks===ceilingChunks?key:(materialName||'walls')+'|'+key;
+        let vertices=chunks.get(chunkKey); if(!vertices)chunks.set(chunkKey,vertices=[]);
         vertices.push(a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z);
         if(chunks===ceilingChunks)ceilingTriangles++;else wallTriangles++;
       }
     }
   });
 
-  cityCollisionSources = [...wallChunks].map(([key,vertices]) => makeWorldTriangleMesh(vertices,'DriveForSpeed_Building_Walls_'+key,material,{cityWallCollider:true}));
+  cityCollisionSources = [...wallChunks].map(([key,vertices]) => makeWorldTriangleMesh(vertices,'DriveForSpeed_Building_Walls_'+key,material,{cityWallCollider:true,cityWallMaterial:key.split('|')[0]}));
   cityCeilingSources = [...ceilingChunks].map(([key,vertices]) => makeWorldTriangleMesh(vertices,'DriveForSpeed_Camera_Ceilings_'+key,material,{cityCameraCeiling:true}));
   for(const [key,vertices] of curbGroundChunks) {
     const mesh=makeWorldTriangleMesh(vertices,'DriveForSpeed_Curb_Tops_'+key,curbGroundMaterial,{cityGroundSurface:true,cityCurbSurface:true});
@@ -3481,11 +3482,31 @@ function addWallLine(x1, z1, x2, z2, nx, nz, minY, maxY) {
     const t = step / steps;
     const x = x1 + (x2 - x1) * t, z = z1 + (z2 - z1) * t;
     addWallCell(Math.floor(x / size), Math.floor(z / size), minY, maxY);
-    // Cells just behind the facade keep oblique walls and wall thickness solid.
-    addWallCell(Math.floor((x + nx * 0.16) / size), Math.floor((z + nz * 0.16) / size), minY, maxY);
-    addWallCell(Math.floor((x - nx * 0.16) / size), Math.floor((z - nz * 0.16) / size), minY, maxY);
+    // One cell behind the facade keeps oblique walls solid without fattening
+    // the hitbox out towards the pavement in front of it.
+    addWallCell(Math.floor((x - nx * 0.1) / size), Math.floor((z - nz * 0.1) / size), minY, maxY);
   }
 }
+// A doorway, mooring or boarding spot needs a pocket with no hitboxes at all.
+function carveCityWallArea(x, z, radius, maxY = Infinity) {
+  const size = CITY_WALL_CELL_SIZE;
+  let removed = 0;
+  for (let cx = Math.floor((x - radius) / size); cx <= Math.floor((x + radius) / size); cx++) {
+    for (let cz = Math.floor((z - radius) / size); cz <= Math.floor((z + radius) / size); cz++) {
+      const cell = cityWallCellGrid.get(wallCellKey(cx, cz));
+      if (!cell || cell.minY > maxY) continue;
+      if (Math.hypot((cx + 0.5) * size - x, (cz + 0.5) * size - z) > radius) continue;
+      cityWallCellGrid.delete(wallCellKey(cx, cz));
+      removed++;
+    }
+  }
+  if (removed) cityCollisionCount = cityWallCellGrid.size;
+  return removed;
+}
+// The map's coarse block volumes cover whole blocks out to the kerb, yards and
+// side roads included. They are massing, not the houses you see, and their walls
+// were what fenced the pavement off. Only the detailed building meshes collide.
+const CITY_WALL_IGNORED_MATERIALS = new Set(['blocks']);
 function buildCityWallBoxes() {
   const started = performance.now();
   // A reload must not stack the previous map's walls or shop interiors.
@@ -3496,6 +3517,8 @@ function buildCityWallBoxes() {
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   const edgeA = new THREE.Vector3(), edgeB = new THREE.Vector3(), normal = new THREE.Vector3();
   for (const mesh of cityCollisionSources) {
+    const wallMaterial = mesh.userData.cityWallMaterial || '';
+    if (CITY_WALL_IGNORED_MATERIALS.has(wallMaterial.trim().toLowerCase())) continue;
     const attribute = mesh.geometry?.attributes?.position;
     if (!attribute) continue;
     for (let i = 0; i + 2 < attribute.count; i += 3) {
@@ -3507,8 +3530,9 @@ function buildCityWallBoxes() {
       const length = normal.length();
       if (length < 1e-6) continue;
       normal.divideScalar(length);
-      // Floors, roofs and kerb tops are ground, never walls.
-      if (Math.abs(normal.y) > 0.6) continue;
+      // Only vertical faces are walls. Sloped awnings, ramps and roof edges
+      // used to turn into invisible fences in front of the buildings.
+      if (Math.abs(normal.y) > 0.5) continue;
       const minY = Math.min(a.y, b.y, c.y), maxY = Math.max(a.y, b.y, c.y);
       if (maxY - minY < 0.2) continue;
       // A vertical face projects onto a line in the XZ plane. Anything with real
@@ -3521,7 +3545,7 @@ function buildCityWallBoxes() {
         const distance = Math.hypot(points[pair[0]].x - points[pair[1]].x, points[pair[0]].z - points[pair[1]].z);
         if (distance > bestLength) { bestLength = distance; p1 = pair[0]; p2 = pair[1]; }
       }
-      if (bestLength < 0.05) continue;
+      if (bestLength < 0.3) continue;
       const points = [a, b, c];
       const nx = Math.abs(normal.x) >= Math.abs(normal.z) ? (Math.sign(normal.x) || 1) : 0;
       const nz = Math.abs(normal.x) >= Math.abs(normal.z) ? 0 : (Math.sign(normal.z) || 1);
@@ -3529,8 +3553,16 @@ function buildCityWallBoxes() {
       faces++;
     }
   }
+  // Cells that only ever reach knee height are kerbs, planters and steps: a car
+  // rolls over them, so they must not read as walls.
+  let lowCells = 0;
+  for (const [key, cell] of cityWallCellGrid) {
+    if (cell.maxY - cell.minY >= 0.5) continue;
+    cityWallCellGrid.delete(key);
+    lowCells++;
+  }
   cityCollisionCount = cityWallCellGrid.size;
-  console.info('Rebuilt city wall hitboxes:', cityWallCellGrid.size, 'cells of', CITY_WALL_CELL_SIZE, 'units from', faces, 'wall faces in', Math.round(performance.now() - started) + 'ms');
+  console.info('Rebuilt city wall hitboxes:', cityWallCellGrid.size, 'cells of', CITY_WALL_CELL_SIZE, 'units from', faces, 'wall faces,', lowCells, 'low kerbs ignored, in', Math.round(performance.now() - started) + 'ms');
 }
 function forEachWallCell(x, z, radius, visit) {
   const size = CITY_WALL_CELL_SIZE;
@@ -4508,6 +4540,9 @@ function advanceCityRoadVehicle(unit,speed,dt,targetHeading=null) {
 }
 let cityMinimap = null;
 let cityMinimapTimer = 0;
+let cityCheckpointRoute = [];
+let cityCheckpointIndex = 0;
+let cityCheckpointStamp = '';
 let cityMinimapExpanded = false;
 let cityMinimapMap = null;
 let cityMinimapMapBounds = null;
@@ -4574,6 +4609,30 @@ function buildCityMinimapMap(root) {
   cityMinimapTimer = 0;
   console.info('Prepared city minimap from road and water geometry:', { width, height, roads: roadMeshes.size });
 }
+// The map's own landmarks, in the order a run follows them: the drag strip, the
+// shops, then the boat dock and the airstrip. The minimap draws this as a route
+// with numbered checkpoints plus an arrow that always points at the next one.
+function ensureCityCheckpointRoute() {
+  const stamp = (cityBoatRig ? 'b' : '') + (cityPlaneRig ? 'p' : '');
+  if (cityCheckpointRoute.length && stamp === cityCheckpointStamp) return;
+  const route = [
+    { x: 0, z: -520, label: 'RACE START', color: '#35e69a' },
+    { x: 0, z: -220, label: 'FINISH', color: '#ffd34d' }
+  ];
+  for (const place of cityBusinessLocations) {
+    route.push({ x: place.x, z: place.z, label: place.name, color: place.name === 'BANK' ? '#ffb454' : '#ff9b4a' });
+  }
+  if (cityBoatRig) route.push({ x: cityBoatRig.position.x, z: cityBoatRig.position.z, label: 'BOAT DOCK', color: '#63d2ff', rig: 'boat' });
+  if (cityPlaneRig) route.push({ x: cityPlaneRig.position.x, z: cityPlaneRig.position.z, label: 'AIRSTRIP', color: '#ffd166', rig: 'plane' });
+  cityCheckpointRoute = route;
+  cityCheckpointStamp = stamp;
+  if (cityCheckpointIndex >= route.length) cityCheckpointIndex = 0;
+}
+function cityCheckpointPoint(point) {
+  if (point.rig === 'boat' && cityBoatRig) return { ...point, x: cityBoatRig.position.x, z: cityBoatRig.position.z };
+  if (point.rig === 'plane' && cityPlaneRig) return { ...point, x: cityPlaneRig.position.x, z: cityPlaneRig.position.z };
+  return point;
+}
 function updateCityMinimap(dt) {
   cityMinimapTimer -= dt;
   if (cityMinimapTimer > 0) return;
@@ -4635,11 +4694,83 @@ function updateCityMinimap(dt) {
     if (cop.disabled || !cop.mesh) continue;
     marker(cop.mesh.position.x, cop.mesh.position.z, '#ff4b50', '');
   }
-  marker(0, -520, '#35e69a', 'RACE');
-  marker(0, -220, '#ffd34d', 'FINISH');
-  for (const building of cityEnterableBuildings) marker(building.interior.x, building.interior.z, building.robbed ? '#7d8b93' : '#ff9b4a', building.type === 'BANK' ? 'BANK' : 'SHOP');
-  if (cityBoatRig) marker(cityBoatRig.position.x, cityBoatRig.position.z, '#63d2ff', 'BOAT');
-  if (cityPlaneRig) marker(cityPlaneRig.position.x, cityPlaneRig.position.z, '#ffd166', 'PLANE');
+  for (const building of cityEnterableBuildings) marker(building.interior.x, building.interior.z, building.robbed ? '#7d8b93' : '#ff9b4a', '');
+  ensureCityCheckpointRoute();
+  const route = cityCheckpointRoute;
+  if (route.length) {
+    const toScreen = (wx, wz) => ({
+      x: centre + (wx - player.position.x) * pixelsPerUnit,
+      y: centre - (wz - player.position.z) * pixelsPerUnit
+    });
+    const startGoal = route[cityCheckpointIndex % route.length];
+    if (Math.hypot(startGoal.x - player.position.x, startGoal.z - player.position.z) < 24) {
+      cityCheckpointIndex = (cityCheckpointIndex + 1) % route.length;
+    }
+    const activeIndex = cityCheckpointIndex % route.length;
+    const points = route.map(cityCheckpointPoint);
+    // Dashed route between the landmarks gives the map a direction of travel.
+    ctx.save();
+    ctx.setLineDash(cityMinimapExpanded ? [8, 6] : [5, 4]);
+    ctx.lineWidth = cityMinimapExpanded ? 2.2 : 1.4;
+    ctx.strokeStyle = 'rgba(94,214,255,.55)';
+    ctx.beginPath();
+    points.forEach((point, index) => {
+      const p = toScreen(point.x, point.z);
+      if (index === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+    });
+    ctx.stroke();
+    ctx.restore();
+    points.forEach((point, index) => {
+      const p = toScreen(point.x, point.z);
+      const dx = p.x - centre, dy = p.y - centre;
+      const distance = Math.hypot(dx, dy) || 1;
+      const active = index === activeIndex;
+      const radius = (cityMinimapExpanded ? 10 : 7) + (active ? 2 : 0);
+      const limit = size / 2 - radius - 9;
+      const clamped = distance > limit;
+      // Off-crop checkpoints become an edge arrow aimed at the real place.
+      if (clamped && !active) return;
+      const x = clamped ? centre + (dx / distance) * limit : p.x;
+      const y = clamped ? centre + (dy / distance) * limit : p.y;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = active ? point.color : 'rgba(9,22,34,.9)';
+      ctx.fill();
+      ctx.lineWidth = active ? 2.4 : 1.4;
+      ctx.strokeStyle = point.color;
+      ctx.stroke();
+      ctx.fillStyle = active ? '#06111b' : point.color;
+      ctx.font = 'bold ' + (cityMinimapExpanded ? 11 : 9) + 'px Arial';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(index + 1), x, y + 0.5);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      if (clamped) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(Math.atan2(dy, dx) + Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(0, -radius - 10);
+        ctx.lineTo(radius * 0.6, -radius - 3.5);
+        ctx.lineTo(-radius * 0.6, -radius - 3.5);
+        ctx.closePath();
+        ctx.fillStyle = point.color;
+        ctx.fill();
+        ctx.restore();
+      } else if (cityMinimapExpanded) {
+        ctx.font = 'bold 10px Arial';
+        ctx.fillStyle = point.color;
+        ctx.fillText(point.label, x + radius + 4, y + 3);
+      }
+    });
+    const goal = points[activeIndex];
+    const goalDistance = Math.round(Math.hypot(goal.x - player.position.x, goal.z - player.position.z));
+    ctx.font = 'bold ' + (cityMinimapExpanded ? 13 : 10) + 'px Arial';
+    ctx.fillStyle = '#9fe7ff';
+    ctx.textAlign = 'left';
+    ctx.fillText('NEXT ' + (activeIndex + 1) + ' · ' + goal.label + ' · ' + goalDistance + ' M', 10, size - (cityMinimapExpanded ? 32 : 27));
+  }
   ctx.save();
   ctx.translate(centre, centre);
   ctx.rotate(heading);
@@ -4657,7 +4788,9 @@ function updateCityMinimap(dt) {
   ctx.fillText('N', centre - 5, 18);
   ctx.font = 'bold 12px Arial';
   ctx.fillStyle = 'rgba(205,225,238,.8)';
-  ctx.fillText(cityMinimapExpanded ? 'P · SHRINK' : 'P · ZOOM', 10, size - 12);
+  ctx.textAlign = 'right';
+  ctx.fillText(cityMinimapExpanded ? 'P · SHRINK' : 'P · ZOOM', size - 10, size - 12);
+  ctx.textAlign = 'left';
 }
 
 function updateCityChaseReasonHud() {
@@ -5541,6 +5674,10 @@ function createSpeedBoat(options={}) {
 }
 
 // --- aircraft model ---------------------------------------------------------
+// The plane is only 3.7 m long and 5.7 m across at this scale, so these match
+// the model exactly and are shared with the runway spawn search.
+const CITY_PLANE_HALF_WIDTH = 7.9 * VEHICLE_SIZE_SCALE;
+const CITY_PLANE_HALF_LENGTH = 5.2 * VEHICLE_SIZE_SCALE;
 function createAircraftModel(options={}) {
   const group=new THREE.Group();
   group.name='prop_aircraft';
@@ -5621,8 +5758,8 @@ function createAircraftModel(options={}) {
   starNav.position.set(7.8,0.2,0.1);
   group.add(portNav,starNav);
   group.scale.setScalar(VEHICLE_SIZE_SCALE);
-  group.userData.collisionHalfWidth=7.9*VEHICLE_SIZE_SCALE;
-  group.userData.collisionHalfLength=5.2*VEHICLE_SIZE_SCALE;
+  group.userData.collisionHalfWidth=CITY_PLANE_HALF_WIDTH;
+  group.userData.collisionHalfLength=CITY_PLANE_HALF_LENGTH;
   group.userData.collisionHalfHeight=1.2*VEHICLE_SIZE_SCALE;
   group.userData.massKg=1150;
   group.userData.kind='plane';
@@ -5658,65 +5795,88 @@ function cityWaterSampleNear(x,z,minDistance=0,maxDistance=Infinity) {
 }
 // The airport is the map's longest clear straight paved run. It doubles as a
 // runway and keeps the plane from spawning across a sidewalk or a wall.
-function cityRunwaySpawn(preferredDistance=140) {
+function findCityRunway(preferredDistance, minClear) {
+  // The plane taxis on its own footprint, so only a paved run where that whole
+  // footprint stays clear counts. The old test ignored the plane body and put it
+  // inside a house hitbox.
+  const halfWidth=CITY_PLANE_HALF_WIDTH, halfLength=CITY_PLANE_HALF_LENGTH;
   const roads=[...cityRoadCandidates]
     .map((road)=>({road,distance:Math.hypot(road.x-citySpawnPosition.x,road.z-citySpawnPosition.z)}))
     .filter((entry)=>entry.distance>60)
     .sort((a,b)=>Math.abs(a.distance-preferredDistance)-Math.abs(b.distance-preferredDistance));
   let best=null;
-  for (const {road,distance} of roads.slice(0,70)) {
+  for (const {road,distance} of roads.slice(0,120)) {
     const groundY=cityRoadHeightAt(road);
-    if (groundY===null) continue;
+    if (groundY===null||cityFootprintBlocked(road.x,road.z,halfWidth,halfLength,0,groundY+0.1,groundY+2.2)) continue;
     for (let step=0;step<8;step++) {
       const heading=step*Math.PI/4;
       const dirX=Math.sin(heading),dirZ=Math.cos(heading);
       let clear=0;
-      for (let d=8;d<=220;d+=8) {
-        if (cityRoadHeightAt({x:road.x+dirX*d,z:road.z+dirZ*d,mesh:road.mesh})===null) break;
+      for (let d=4;d<=200;d+=4) {
+        const x=road.x+dirX*d,z=road.z+dirZ*d;
+        const y=cityRoadHeightAt({x,z,mesh:road.mesh});
+        if (y===null) break;
+        if (cityFootprintBlocked(x,z,halfWidth,halfLength,heading,y+0.1,groundY+2.2)) break;
         clear=d;
       }
-      if (clear<100) continue;
-      if (cityBuildingBlocksPath({x:road.x,z:road.z},{x:road.x+dirX*clear,z:road.z+dirZ*clear},groundY)) continue;
-      const score=clear-distance*0.25;
+      if (clear<minClear) continue;
+      const score=clear-distance*0.2;
       if (!best||score>best.score) best={x:road.x,z:road.z,y:groundY,heading,clear,score};
     }
   }
-  if (best) return {x:best.x,y:best.y+0.16,z:best.z,heading:best.heading,length:best.clear};
-  return null;
+  return best;
+}
+function cityRunwaySpawn(preferredDistance=140) {
+  // Prefer a long clear run, then accept a shorter one rather than leaving the
+  // map without a plane.
+  let best=null;
+  for (const minClear of [48,28,14,6]) {
+    best=findCityRunway(preferredDistance,minClear);
+    if (best) break;
+  }
+  if (!best) return null;
+  return {x:best.x,y:best.y+0.16,z:best.z,heading:best.heading,length:best.clear};
 }
 // Boats belong at the map's dock/quay water. The city GLB has only two small
 // water quads, so moor the boat against the shore of the pond nearest a road,
 // with the bow pointing into open water.
 function cityDockSpawn() {
-  if (!cityWaterSurfaceMeshes.length || !cityRoadCandidates.length) return null;
+  // Moor the boat in genuinely open water: every probe around the hull must be
+  // water too, so the boat never straddles the bank or a building hitbox.
+  if (!cityWaterSurfaceMeshes.length) return null;
   const box = new THREE.Box3();
-  const centre = new THREE.Vector3();
   let best = null;
   for (const mesh of cityWaterSurfaceMeshes) {
     box.setFromObject(mesh);
     if (box.isEmpty()) continue;
-    box.getCenter(centre);
-    let road = null;
-    for (const candidate of cityRoadCandidates) {
-      const distance = Math.hypot(candidate.x - centre.x, candidate.z - centre.z);
-      if (!road || distance < road.distance) road = { candidate, distance };
+    const spanX = box.max.x - box.min.x, spanZ = box.max.z - box.min.z;
+    const heading = spanX >= spanZ ? Math.PI / 2 : 0;
+    const dirX = Math.sin(heading), dirZ = Math.cos(heading);
+    // Hull-sized probes that scale down for the small ponds.
+    const reach = Math.max(1.1, Math.min(3.2, Math.min(spanX, spanZ) * 0.24));
+    const probes = [[reach, 0], [-reach, 0], [0, reach], [0, -reach],
+      [reach * 0.7, reach * 0.7], [-reach * 0.7, reach * 0.7], [reach * 0.7, -reach * 0.7], [-reach * 0.7, -reach * 0.7]];
+    let pondBest = null;
+    for (let x = box.min.x; x <= box.max.x; x += 0.5) {
+      for (let z = box.min.z; z <= box.max.z; z += 0.5) {
+        const y = cityWaterHeightAt(x, z);
+        if (y === null) continue;
+        let water = 0;
+        for (const [ox, oz] of probes) {
+          const height = cityWaterHeightAt(x + ox, z + oz);
+          if (height !== null && Math.abs(height - y) <= 0.6) water++;
+        }
+        if (water < probes.length) continue;
+        if (cityWaterHeightAt(x + dirX * 3, z + dirZ * 3) === null) continue;
+        if (cityWaterHeightAt(x - dirX * 3, z - dirZ * 3) === null) continue;
+        const margin = Math.min(x - box.min.x, box.max.x - x, z - box.min.z, box.max.z - z);
+        const score = margin + water * 2;
+        if (!pondBest || score > pondBest.score) pondBest = { x, z, y, heading, score };
+      }
     }
-    if (!road || road.distance > 90) continue;
-    const dirX = (road.candidate.x - centre.x) / Math.max(0.001, road.distance);
-    const dirZ = (road.candidate.z - centre.z) / Math.max(0.001, road.distance);
-    const halfSpan = Math.max(box.max.x - box.min.x, box.max.z - box.min.z) / 2;
-    let water = null;
-    for (let inset = 0.8; inset <= halfSpan; inset += 0.4) {
-      const distance = Math.max(0.6, halfSpan - inset);
-      const x = centre.x + dirX * distance, z = centre.z + dirZ * distance;
-      const y = cityWaterHeightAt(x, z);
-      if (y === null) continue;
-      water = { x, z, y, distance: road.distance };
-      break;
-    }
-    if (!water) continue;
-    if (!best || water.distance < best.distance) best = { ...water, heading: Math.atan2(-dirX, -dirZ) };
+    if (pondBest && (!best || pondBest.score > best.score)) best = pondBest;
   }
+  if (best) delete best.score;
   return best;
 }
 function spawnCitySpecialVehicles() {
@@ -5730,6 +5890,9 @@ function spawnCitySpecialVehicles() {
       cityBoatHome={x:water.x,y:water.y+0.06,z:water.z,heading:water.heading??Math.atan2(citySpawnPosition.x-water.x,citySpawnPosition.z-water.z)};
       cityBoatRig.rotation.y=cityBoatHome.heading;
       scene.add(cityBoatRig);
+      // The mooring has to be walkable too, so drop the hitboxes around it.
+      const cleared=carveCityWallArea(water.x,water.z,4.6,water.y+2.6);
+      if (cleared) console.info('Cleared wall cells around the boat dock:',cleared);
     }
   }
   if (!cityPlaneRig) {
