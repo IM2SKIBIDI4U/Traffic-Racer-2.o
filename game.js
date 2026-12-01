@@ -1,17 +1,30 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
-import { applyCameraMode } from './camera-modes.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js';
+
+// Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
+// models lose detail without the pinholes a naive vertex weld leaves behind.
+let meshoptSimplifier = null;
+import('https://cdn.jsdelivr.net/npm/meshoptimizer@0.25.0/meshopt_simplifier.module.js')
+  .then(async (module) => {
+    const simplifier = module.MeshoptSimplifier;
+    if (!simplifier?.supported) return;
+    await simplifier.ready;
+    meshoptSimplifier = simplifier;
+  })
+  .catch((error) => console.warn('Mesh simplifier unavailable; using fallback decimation.', error));
 
 const $ = (id) => document.getElementById(id);
 const VEHICLE_SIZE_SCALE = 0.3584;
 const VEHICLE_SPEED_SCALE = 0.4;
 const CITY_MAX_DRIVABLE_STEP = 0.65;
 const GRAPHICS_QUALITY_PRESETS = Object.freeze({
-  low:    {initialPixelRatio:0.62,minPixelRatio:0.5,maxPixelRatio:0.82,shadowMapSize:0,vegetationDistance:150,weatherParticles:110,fogScale:0.86,exposure:1.02},
-  medium: {initialPixelRatio:0.84,minPixelRatio:0.55,maxPixelRatio:1.0,shadowMapSize:0,vegetationDistance:225,weatherParticles:240,fogScale:1,exposure:1.06},
-  high:   {initialPixelRatio:1.15,minPixelRatio:0.62,maxPixelRatio:1.35,shadowMapSize:1024,vegetationDistance:290,weatherParticles:360,fogScale:1.12,exposure:1.08},
-  max:    {initialPixelRatio:1.6,minPixelRatio:0.7,maxPixelRatio:1.75,shadowMapSize:2048,vegetationDistance:350,weatherParticles:420,fogScale:1.24,exposure:1.1}
+  low:    {initialPixelRatio:0.62,minPixelRatio:0.5,maxPixelRatio:0.82,shadowMapSize:0,vegetationDistance:110,weatherParticles:110,fogScale:0.86,exposure:1.02},
+  medium: {initialPixelRatio:0.84,minPixelRatio:0.55,maxPixelRatio:1.0,shadowMapSize:0,vegetationDistance:155,weatherParticles:240,fogScale:1,exposure:1.06},
+  high:   {initialPixelRatio:1.15,minPixelRatio:0.62,maxPixelRatio:1.35,shadowMapSize:1024,vegetationDistance:215,weatherParticles:360,fogScale:1.12,exposure:1.08},
+  max:    {initialPixelRatio:1.6,minPixelRatio:0.7,maxPixelRatio:1.75,shadowMapSize:2048,vegetationDistance:270,weatherParticles:420,fogScale:1.24,exposure:1.1}
 });
 let graphicsQuality = 'medium';
 try {
@@ -90,7 +103,7 @@ const trafficVehicles = [];
 let activeTrafficVehicles = null;
 const particles = [];
 const lanes = [-6.75, -2.25, 2.25, 6.75];
-const keys = { left: false, right: false, accelerate: false, brake: false, drift: false, nitro: false };
+const keys = { left: false, right: false, accelerate: false, brake: false, drift: false, nitro: false, pitchUp: false, pitchDown: false };
 const cars = [
   { id: 'starter', name: 'LEXUS LS 500H', color: 0x1678c8, cost: 0, maxSpeed: 190, acceleration: 25, handling: 8.3, modelStyle: 0 },
   { id: 'rally', name: 'RALLY GT', color: 0xd54b3e, cost: 250, maxSpeed: 205, acceleration: 34, handling: 9.2, modelStyle: 1 },
@@ -183,6 +196,9 @@ let cityPoliceSpawnTimer = 0;
 let cityTrafficSpawnTimer = 0;
 const CITY_TRAFFIC_TARGET = 8;
 const CITY_TRAFFIC_LIMIT = 12;
+// Beyond this distance a traffic car is drawn with a cheap proxy body instead
+// of the imported model, which is far too heavy to have a dozen of on screen.
+const CITY_TRAFFIC_DETAIL_DISTANCE = 44;
 let cityOnFoot = false;
 let cityAvatar = null;
 let cityParkedCar = null;
@@ -192,6 +208,29 @@ let cityChaseReasonHud = null;
 let cityWantedReason = '';
 const cityRaceMarkers = [{x:0,z:-520,label:'DRAG START'},{x:0,z:-220,label:'DRAG FINISH'}];
 const cityBusinessLocations = [{x:180,z:180,name:'CORNER STORE'},{x:-270,z:90,name:'JEWELRY SHOP'},{x:360,z:-270,name:'BANK'}];
+// Extra vehicles, enterable buildings and robbery state.
+let cityCarRig = null;
+let cityBoatRig = null;
+let cityPlaneRig = null;
+let cityBoatHome = null;
+let cityPlaneHome = null;
+let cityPilotedKind = 'car'; // 'car' | 'boat' | 'plane'
+let boatSpeedMps = 0;
+let boatHeading = 0;
+let planeSpeedMps = 0;
+let planeHeading = 0;
+let planePitch = 0;
+let planeRoll = 0;
+let planeAltitude = 0;
+let planeVerticalSpeed = 0;
+let planeGrounded = true;
+let cityPoliceBoats = [];
+let cityEnterableBuildings = [];
+let cityRobbery = null;
+let cityRobberyHud = null;
+let cityVehicleHintHud = null;
+let cityHintTimer = 0;
+const cityCameraAnchor = new THREE.Object3D();
 
 let repairSpawnTimer = 5;
 let policeCatchTime = 0;
@@ -537,6 +576,31 @@ const dracoLoader = new DRACOLoader();
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
 gltfLoader.setDRACOLoader(dracoLoader);
 
+// GitHub Pages serves Git LFS pointers for these GLBs, so the real objects must
+// come from an LFS-aware host. Try each known mirror in turn.
+const PLAYER_MODEL_URLS = [
+  'https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/2023_lexus_ls_500h.glb',
+  'https://github.com/IM2SKIBIDI4U/Traffic-Racer-2.o/raw/main/2023_lexus_ls_500h.glb'
+];
+const TRAFFIC_MODEL_URLS = [
+  'https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/traffic_rider_npc_vehicles.glb',
+  'https://github.com/IM2SKIBIDI4U/Traffic-Racer-2.o/raw/main/traffic_rider_npc_vehicles.glb'
+];
+function loadGltfWithFallback(urls, onProgress) {
+  return new Promise((resolve, reject) => {
+    let index = 0;
+    const attempt = () => {
+      if (index >= urls.length) { reject(new Error('No vehicle model source responded')); return; }
+      const url = urls[index++];
+      gltfLoader.load(url, (gltf) => resolve(gltf), onProgress, (error) => {
+        console.warn('Vehicle model source failed, trying the next one:', url, error);
+        attempt();
+      });
+    };
+    attempt();
+  });
+}
+
 let starterModelPromise;
 let startupLoadFinished = false;
 let starterLoadFinished = false;
@@ -595,10 +659,155 @@ function loadStarterModel() {
   if (!starterModelPromise) {
     starterModelPromise = new Promise((resolve, reject) => {
 // GitHub Pages serves the Git LFS pointer; this URL serves the actual LFS object.
-gltfLoader.load('https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/2023_lexus_ls_500h.glb', (gltf) => resolve(gltf.scene), updateLoadingScreen, reject);
+loadGltfWithFallback(PLAYER_MODEL_URLS, updateLoadingScreen).then((gltf) => resolve(gltf.scene)).catch(reject);
 });
 }
 return starterModelPromise;
+}
+// Collapse dense imported geometry onto a small position grid. Vertices that
+// share a cell weld to one representative (which keeps its authored normal, UV
+// and colour), and triangles that become degenerate vanish. This is how the
+// 650k-triangle Lexus is cut to a few percent of its triangles without touching
+// its materials or textures.
+function decimateGeometryByGrid(geometry, cellSize) {
+  const position = geometry?.getAttribute('position');
+  if (!position || !(cellSize > 0)) return geometry;
+  const indexArray = geometry.index ? geometry.index.array : null;
+  const cornerCount = indexArray ? indexArray.length : position.count;
+  const originalTriangles = cornerCount / 3;
+  if (originalTriangles < 2000) return geometry;
+  const names = [];
+  const sourceAttributes = [];
+  for (const name of ['position', 'normal', 'uv', 'color']) {
+    const attribute = geometry.getAttribute(name);
+    if (!attribute || attribute.isInterleavedBufferAttribute || attribute.itemSize > 4) continue;
+    names.push(name);
+    sourceAttributes.push(attribute);
+  }
+  if (!names.length) return geometry;
+  const inverse = 1 / cellSize;
+  const cells = new Map();
+  const representative = new Uint32Array(position.count);
+  for (let i = 0; i < position.count; i++) {
+    const key = Math.round(position.getX(i) * inverse) + ',' + Math.round(position.getY(i) * inverse) + ',' + Math.round(position.getZ(i) * inverse);
+    let rep = cells.get(key);
+    if (rep === undefined) { rep = i; cells.set(key, i); }
+    representative[i] = rep;
+  }
+  const corners = [];
+  for (let t = 0; t < cornerCount; t += 3) {
+    const a = representative[indexArray ? indexArray[t] : t];
+    const b = representative[indexArray ? indexArray[t + 1] : t + 1];
+    const c = representative[indexArray ? indexArray[t + 2] : t + 2];
+    if (a === b || b === c || a === c) continue;
+    corners.push(a, b, c);
+  }
+  if (!corners.length || corners.length > originalTriangles * 3 * 0.97) return geometry;
+  const simplified = new THREE.BufferGeometry();
+  for (let n = 0; n < names.length; n++) {
+    const attribute = sourceAttributes[n];
+    const itemSize = attribute.itemSize;
+    const array = new attribute.array.constructor(corners.length * itemSize);
+    for (let v = 0; v < corners.length; v++) {
+      const source = corners[v] * itemSize;
+      for (let k = 0; k < itemSize; k++) array[v * itemSize + k] = attribute.array[source + k];
+    }
+    simplified.setAttribute(names[n], new THREE.BufferAttribute(array, itemSize, attribute.normalized));
+  }
+  simplified.computeBoundingBox();
+  simplified.computeBoundingSphere();
+  return simplified;
+}
+function simplifyGeometryWithMeshopt(geometry, targetRatio, relativeError, flags) {
+  if (!meshoptSimplifier || !geometry?.index || geometry.groups.length > 1) return null;
+  const position = geometry.getAttribute('position');
+  if (!position || position.isInterleavedBufferAttribute) return null;
+  const source = geometry.index.array;
+  const triangles = source.length / 3;
+  if (triangles < 800) return null;
+  const indices = source instanceof Uint32Array ? source : new Uint32Array(source);
+  const targetIndexCount = Math.max(300, Math.floor(indices.length * targetRatio / 3) * 3);
+  if (targetIndexCount >= indices.length) return null;
+  try {
+    const scale = meshoptSimplifier.getScale(position.array, position.itemSize) || 1;
+    const [simplified] = meshoptSimplifier.simplify(indices, position.array, position.itemSize, targetIndexCount, relativeError * scale, flags);
+    if (!simplified || simplified.length < 3 || simplified.length >= indices.length) return null;
+    const next = new THREE.BufferGeometry();
+    for (const name of Object.keys(geometry.attributes)) next.setAttribute(name, geometry.attributes[name]);
+    next.setIndex(new THREE.BufferAttribute(new Uint32Array(simplified), 1));
+    next.computeBoundingBox();
+    next.computeBoundingSphere();
+    return next;
+  } catch (error) {
+    console.warn('Mesh simplification failed for a model part:', error);
+    return null;
+  }
+}
+function simplifyVehicleMeshes(root, targetRatio, relativeError) {
+  if (!root || !meshoptSimplifier) return root;
+  let before = 0, after = 0;
+  root.traverse((object) => {
+    if (!object.isMesh || object.isSkinnedMesh || !object.geometry?.index) return;
+    const geometry = object.geometry;
+    const triangles = geometry.index.count / 3;
+    if (triangles < 1500) return;
+    before += triangles;
+    const simplified = simplifyGeometryWithMeshopt(geometry, targetRatio, relativeError, ['LockBorder']);
+    if (simplified) object.geometry = simplified;
+    after += (object.geometry.index ? object.geometry.index.count : (object.geometry.attributes.position?.count || 0)) / 3;
+  });
+  if (before) console.info('Simplified vehicle model:', Math.round(before), '->', Math.round(after), 'triangles');
+  return root;
+}
+function decimateVehicleMeshes(root, cellSize) {
+  if (!root || !(cellSize > 0)) return root;
+  let before = 0, after = 0;
+  root.traverse((object) => {
+    if (!object.isMesh || object.isSkinnedMesh || !object.geometry) return;
+    const geometry = object.geometry;
+    const triangles = (geometry.index ? geometry.index.count : (geometry.attributes.position?.count || 0)) / 3;
+    if (triangles < 2000) return;
+    before += triangles;
+    const simplified = decimateGeometryByGrid(geometry, cellSize);
+    if (simplified !== geometry) object.geometry = simplified;
+    after += (simplified.index ? simplified.index.count : (simplified.attributes.position?.count || 0)) / 3;
+  });
+  if (before) console.info('Decimated vehicle model:', Math.round(before), '->', Math.round(after), 'triangles');
+  return root;
+}
+// The map's tree and hedge meshes carry about 800k triangles. Welding them onto
+// a small grid keeps the same silhouettes and materials for a fraction of the
+// vertex load, which is what makes the streets run at a steady frame rate.
+function decimateCityTileMeshes(mapRoot) {
+  if (!mapRoot?.traverse || !meshoptSimplifier) return;
+  let before = 0, after = 0;
+  mapRoot.traverse((object) => {
+    if (!object.isMesh || !object.geometry?.index) return;
+    if (!/^D4S_Tile_/i.test(object.name || '')) return;
+    if (!/building|accesor|block/i.test(object.name || '')) return;
+    const geometry = object.geometry;
+    const triangles = geometry.index.count / 3;
+    before += triangles;
+    const simplified = simplifyGeometryWithMeshopt(geometry, 0.55, 0.004);
+    if (simplified) object.geometry = simplified;
+    after += (simplified ? simplified.index.count : geometry.index.count) / 3;
+  });
+  if (before) console.info('Simplified city buildings:', Math.round(before), '->', Math.round(after), 'triangles');
+}
+function decimateCityVegetation(cellSize) {
+  if (!(cellSize > 0)) return;
+  let before = 0, after = 0;
+  for (const chunk of cityVegetationChunks) {
+    const mesh = chunk.mesh;
+    const geometry = mesh?.geometry;
+    if (!geometry) continue;
+    const triangles = (geometry.index ? geometry.index.count : (geometry.attributes.position?.count || 0)) / 3;
+    before += triangles;
+    const simplified = simplifyGeometryWithMeshopt(geometry, 0.45, 0.02) || decimateGeometryByGrid(geometry, cellSize);
+    if (simplified !== geometry) mesh.geometry = simplified;
+    after += (simplified.index ? simplified.index.count : (simplified.attributes.position?.count || 0)) / 3;
+  }
+  if (before) console.info('Decimated city vegetation:', Math.round(before), '->', Math.round(after), 'triangles');
 }
 function prepareStarterModel(source) {
 const model = source.clone(true);
@@ -630,13 +839,15 @@ model.updateWorldMatrix(true, true);
 const finalBox = new THREE.Box3().setFromObject(model);
 const center = finalBox.getCenter(new THREE.Vector3());
 model.position.set(-center.x, -finalBox.min.y, -center.z);
-model.traverse((object) => {
-if (object.isMesh) {
-object.castShadow = true;
-object.receiveShadow = true;
-}
-});
-return model;
+  model.traverse((object) => {
+    if (object.isMesh) {
+      object.castShadow = true;
+      object.receiveShadow = true;
+    }
+  });
+  const merged = mergeVehicleStaticMeshes(model);
+  if (meshoptSimplifier) return simplifyVehicleMeshes(merged, 0.12, 0.02);
+  return decimateVehicleMeshes(merged, Math.max(size.x, size.y, size.z) * 0.013);
 }
 function getTrafficWheels(model) {
 const wheels = [];
@@ -645,6 +856,111 @@ const name = (object.name || '').toLowerCase();
 if (object.children.length && (name.includes('teker') || name.startsWith('wheels_new_trucks_'))) wheels.push(object);
 });
 return wheels;
+}
+
+// Imported vehicle GLBs arrive split into hundreds of single-material meshes,
+// so every NPC clone used to cost hundreds of draw calls. Bake each static
+// part into the car's local space and merge the parts that share a material,
+// leaving rotating wheel groups and the contact shadow untouched.
+// Vehicles clone one material instance per part, so batching on the instance
+// alone barely helps. Parts that only differ by name still shade identically,
+// so batch on the visible material properties instead.
+function vehicleMaterialSignature(material) {
+  if (!material) return 'none';
+  return [
+    material.type,
+    material.map ? material.map.uuid : '',
+    material.normalMap ? material.normalMap.uuid : '',
+    material.roughnessMap ? material.roughnessMap.uuid : '',
+    material.metalnessMap ? material.metalnessMap.uuid : '',
+    material.emissiveMap ? material.emissiveMap.uuid : '',
+    material.alphaMap ? material.alphaMap.uuid : '',
+    material.aoMap ? material.aoMap.uuid : '',
+    material.color ? material.color.getHexString() : '',
+    material.emissive ? material.emissive.getHexString() : '',
+    material.emissiveIntensity ?? '',
+    material.metalness ?? '',
+    material.roughness ?? '',
+    material.opacity ?? '',
+    material.transparent ? 'transparent' : '',
+    material.alphaTest ?? '',
+    material.vertexColors ? 'vertexColors' : '',
+    material.side ?? ''
+  ].join('|');
+}
+// Imported cars model their whole cabin. Through tinted glass that trim is
+// never visible from outside, so NPC clones drop it to save triangles and
+// draw calls; the player's own car keeps every part for the cockpit view.
+function hideVehicleInteriorMeshes(root) {
+  if (!root) return root;
+  root.traverse((object) => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    const label = ((object.name || '') + ' ' + materials.map((entry) => entry?.name || '').join(' ')).toLowerCase();
+    if (/(^|[_ -])int[_ -]|interior|seat|dashboard|steering|pedal/.test(label)) object.visible = false;
+  });
+  return root;
+}
+function mergeVehicleStaticMeshes(root) {
+  if (!root || root.userData.vehicleMeshBatches !== undefined) return root;
+  root.updateWorldMatrix(true, true);
+  const rootInverse = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const animated = new Set(getTrafficWheels(root));
+  const isAnimated = (object) => {
+    for (let node = object; node && node !== root; node = node.parent) {
+      if (animated.has(node) || node.userData?.isGroundShadow) return true;
+    }
+    return false;
+  };
+  const byMaterial = new Map();
+  root.traverse((object) => {
+    if (!object.isMesh || object.isSkinnedMesh || !object.geometry || !object.visible) return;
+    if (Array.isArray(object.material) || !object.material) return;
+    if (object.geometry.morphAttributes && Object.keys(object.geometry.morphAttributes).length) return;
+    if (isAnimated(object)) return;
+    const signature = vehicleMaterialSignature(object.material);
+    const batch = byMaterial.get(signature);
+    if (batch) batch.meshes.push(object);
+    else byMaterial.set(signature, { material: object.material, meshes: [object] });
+  });
+  let batches = 0;
+  for (const { material: batchedMaterial, meshes } of byMaterial.values()) {
+    if (meshes.length < 2) continue;
+    const parts = [];
+    for (const mesh of meshes) {
+      const geometry = mesh.geometry.clone();
+      geometry.applyMatrix4(new THREE.Matrix4().multiplyMatrices(rootInverse, mesh.matrixWorld));
+      const position = geometry.getAttribute('position');
+      if (!position) { geometry.dispose(); continue; }
+      if (!geometry.getAttribute('normal')) geometry.computeVertexNormals();
+      if (!geometry.getAttribute('uv')) geometry.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(position.count * 2), 2));
+      if (!geometry.getAttribute('color')) geometry.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(position.count * 3).fill(1), 3));
+      for (const name of Object.keys(geometry.attributes)) {
+        if (name !== 'position' && name !== 'normal' && name !== 'uv' && name !== 'color') geometry.deleteAttribute(name);
+      }
+      geometry.clearGroups();
+      parts.push(geometry);
+    }
+    if (parts.length < 2) { for (const part of parts) part.dispose(); continue; }
+    const indexed = parts.every((geometry) => geometry.index);
+    const prepared = indexed ? parts : parts.map((geometry) => geometry.index ? geometry.toNonIndexed() : geometry);
+    const merged = mergeGeometries(prepared, false);
+    if (!merged) { for (const part of parts) part.dispose(); continue; }
+    merged.computeBoundingBox();
+    merged.computeBoundingSphere();
+    const batchMesh = new THREE.Mesh(merged, batchedMaterial);
+    batchMesh.name = 'merged_' + (batchedMaterial.name || 'vehicle_part');
+    batchMesh.castShadow = meshes.some((mesh) => mesh.castShadow);
+    batchMesh.receiveShadow = meshes.some((mesh) => mesh.receiveShadow);
+    batchMesh.userData.mergedVehicleBatch = true;
+    for (const mesh of meshes) mesh.parent && mesh.parent.remove(mesh);
+    root.add(batchMesh);
+    batches++;
+    for (const part of parts) part.dispose();
+  }
+  root.userData.vehicleMeshBatches = batches;
+  if (batches) console.info('Merged vehicle parts by material:', batches, 'static batches');
+  return root;
 }
 
 // Traffic models keep their original GLB materials, textures and vertex colours,
@@ -686,12 +1002,11 @@ function prepareTrafficModel(source) {
   model.userData.collisionHalfLength = scaledSize.z * 0.5;
   model.userData.collisionHalfHeight = scaledSize.y * 0.48;
   attachVehicleGroundShadow(model);
-  return model;
+  return mergeVehicleStaticMeshes(model);
 }
 function loadTrafficModels() {
-  gltfLoader.load(
-    'https://media.githubusercontent.com/media/im2skibidi4u/Traffic-Racer-2.o/main/traffic_rider_npc_vehicles.glb',
-    async (gltf) => {
+  loadGltfWithFallback(TRAFFIC_MODEL_URLS, (event) => updateLoadingScreen(event, 'traffic models'))
+    .then(async (gltf) => {
       try {
         gltf.scene.updateMatrixWorld(true);
 
@@ -830,16 +1145,41 @@ function loadTrafficModels() {
 
           const pivot = new THREE.Group();
           pivot.add(raw);
-          if (size.x > size.z * 1.15) {
-            pivot.rotation.y = Math.PI / 2;
+          // Point the car down its own +Z using the GLB's wheel groups: the city
+          // AI moves a car toward +Z for heading 0, and the old blind 180° turn
+          // left every traffic car facing backwards.
+          const wheelCentre = (test) => {
+            const centre = new THREE.Vector3();
+            let count = 0;
+            raw.traverse((node) => {
+              if (!node.name || !node.children.length) return;
+              if (!test(node.name.toLowerCase())) return;
+              const box = new THREE.Box3().setFromObject(node);
+              if (box.isEmpty()) return;
+              centre.add(box.getCenter(new THREE.Vector3()));
+              count++;
+            });
+            return count ? centre.divideScalar(count) : null;
+          };
+          const frontCentre = wheelCentre((name) => name.startsWith('on_teker') || name.startsWith('wheels_new_trucks_on'));
+          const rearCentre = wheelCentre((name) => name.startsWith('arka_teker') || name.startsWith('wheels_new_trucks_arka'));
+          let pivotHeading = null;
+          if (frontCentre && rearCentre) {
+            const dx = frontCentre.x - rearCentre.x, dz = frontCentre.z - rearCentre.z;
+            if (Math.hypot(dx, dz) > 0.05) pivotHeading = -Math.atan2(dx, dz);
           }
-          pivot.rotation.y += Math.PI; // <-- Add this line to turn the cars around 180°
+          if (pivotHeading === null) pivotHeading = size.x > size.z * 1.15 ? Math.PI / 2 : 0;
+          pivot.rotation.y = pivotHeading;
           pivot.updateMatrixWorld(true);
 
           const finalBox = new THREE.Box3().setFromObject(pivot);
           const finalSize = finalBox.getSize(new THREE.Vector3());
-
-          if (finalSize.y < 0.9 || finalSize.x < 1.2 || finalSize.z < 2.2) return;
+          // The model has already been scaled to the player's world length (about
+          // 1.5 units), so validate proportions instead of absolute metres here.
+          const finalLength = Math.max(finalSize.x, finalSize.z);
+          const finalWidth = Math.min(finalSize.x, finalSize.z);
+          if (finalLength < 0.8 || finalWidth < 0.25 || finalSize.y < 0.25) return;
+          if (finalLength < finalWidth * 1.15) return;
 
           const wrapper = new THREE.Group();
           wrapper.name = object.name || `vehicle_${index}`;
@@ -851,7 +1191,8 @@ function loadTrafficModels() {
           attachVehicleGroundShadow(wrapper);
           matchBotVehicleToPlayerSize(wrapper);
 
-          trafficVehicles.push(wrapper);
+          hideVehicleInteriorMeshes(wrapper);
+          trafficVehicles.push(mergeVehicleStaticMeshes(wrapper));
         });
 
         if (!trafficVehicles.length) throw new Error('No traffic vehicle models were found');
@@ -865,16 +1206,14 @@ function loadTrafficModels() {
         trafficLoadFinished = true;
         finishLoadingScreen();
       }
-    },
-    (event) => updateLoadingScreen(event, 'traffic models'),
-    (error) => {
+    })
+    .catch((error) => {
       console.error('Could not load traffic_rider_npc_vehicles.glb:', error);
       createTrafficVariants();
       $('loading-message').textContent = 'Traffic models unavailable; using fallback vehicles.';
       trafficLoadFinished = true;
       finishLoadingScreen();
-    }
-  );
+    });
 }
 function applyPlayerPaint(color) {
   if (!player || !Number.isFinite(color) || color <= 0) return;
@@ -934,6 +1273,7 @@ if (player.userData.starterModel) {
 player.remove(player.userData.starterModel);
 player.userData.starterModel = null;
 player.userData.paintTargets = null;
+player.userData.interiorMeshes = null;
 }
 for (const child of player.userData.syntheticChildren || []) child.visible = true;
 if (carId === 'starter') {
@@ -943,6 +1283,16 @@ if (selectedCar === carId) {
 const model = prepareStarterModel(source);
 player.userData.starterModel = model;
 player.add(model);
+// The cabin trim is only ever seen from the cockpit camera, so keep a handle
+// on those parts and hide them for every third-person view.
+const interiorMeshes = [];
+model.traverse((object) => {
+if (!object.isMesh) return;
+const materials = Array.isArray(object.material) ? object.material : [object.material];
+const label = ((object.name || '') + ' ' + materials.map((entry) => entry?.name || '').join(' ')).toLowerCase();
+if (/(^|[_ -])int[_ -]|interior|seat|dashboard|steering|pedal/.test(label)) interiorMeshes.push(object);
+});
+player.userData.interiorMeshes = interiorMeshes;
 applyPlayerPaint(Number(load('tr-custom-paint',String(spec.color))));
 for (const child of player.userData.syntheticChildren || []) child.visible = false;
 }
@@ -1672,7 +2022,9 @@ cityHeading = 0;
 cityDistance = 0;
 cityRepairTimer = 3;
 dragRaceActive=false;
-cityOnFoot=false;if(cityAvatar){scene.remove(cityAvatar);cityAvatar=null;}if(cityParkedCar){scene.remove(cityParkedCar);cityParkedCar=null;}if(player)player.visible=true;
+  cityPilotedKind='car';if(cityCarRig)player=cityCarRig;
+  resetCityExtraVehicles();
+  cityOnFoot=false;if(cityAvatar){scene.remove(cityAvatar);cityAvatar=null;}if(cityParkedCar){scene.remove(cityParkedCar);cityParkedCar=null;}if(player)player.visible=true;
 cityWantedLevel=0; cityLawbreakingTime=0; cityPoliceSpawnTimer=0; cityTrafficSpawnTimer=0; cityWantedReason='';
 if(cityCrimeHud)cityCrimeHud.style.display='none';
 if(cityChaseReasonHud)cityChaseReasonHud.style.display='none';
@@ -1895,10 +2247,10 @@ function setLocation(index) {
 function effectiveCarStats(spec) {
   const traction = weatherMode === 'snow' ? 0.7 : weatherMode === 'rain' ? 0.86 : weatherMode === 'fog' ? 0.96 : 1;
   return {
-    maxSpeed: (spec.maxSpeed + upgradeLevels.engine*8) * (weatherMode === 'snow' ? 0.82 : weatherMode === 'rain' ? 0.92 : 1) * VEHICLE_SPEED_SCALE,
-    acceleration: (spec.acceleration + upgradeLevels.engine*1.8) * traction * VEHICLE_SPEED_SCALE,
+    maxSpeed: (spec.maxSpeed + upgradeLevels.engine*8) * 0.7 * (weatherMode === 'snow' ? 0.82 : weatherMode === 'rain' ? 0.92 : 1) * VEHICLE_SPEED_SCALE,
+    acceleration: (spec.acceleration + upgradeLevels.engine*1.8) * 0.65 * traction * VEHICLE_SPEED_SCALE,
     handling: (spec.handling + upgradeLevels.handling*0.65) * traction,
-    braking: (45 + upgradeLevels.brakes*8) * (weatherMode === 'snow' ? 0.7 : weatherMode === 'rain' ? 0.84 : 1)
+    braking: (45 + upgradeLevels.brakes*8) * 0.9 * (weatherMode === 'snow' ? 0.7 : weatherMode === 'rain' ? 0.84 : 1)
   };
 }
 function saveAchievements() { save('tr-achievements',JSON.stringify([...unlockedAchievements])); }
@@ -2934,15 +3286,21 @@ function createDriveForSpeedRoadWaterSurfaces(root) {
     const mesh = makeWorldTriangleMesh(chunk.vertices,'DriveForSpeed_Road_'+key,roadMaterial,{
       cityRoadSurface:true,cityGroundSurface:true,cityRoadCandidate:chunk.first
     });
+    // Raycast-only helper surface: keep it in the graph for ground queries but
+    // out of the render list, since an opacity-0 material still costs a draw.
+    mesh.visible=false;
     cityRoot.add(mesh); roadChunks++;
   }
   let groundChunks = 0;
   for(const [key,chunk] of chunks.ground) {
-    cityRoot.add(makeWorldTriangleMesh(chunk.vertices,'DriveForSpeed_Walkable_'+key,groundMaterial,{cityGroundSurface:true}));
+    const mesh=makeWorldTriangleMesh(chunk.vertices,'DriveForSpeed_Walkable_'+key,groundMaterial,{cityGroundSurface:true});
+    mesh.visible=false;
+    cityRoot.add(mesh);
     groundChunks++;
   }
   for (const [key,chunk] of chunks.water) {
     const mesh = makeWorldTriangleMesh(chunk.vertices,'DriveForSpeed_Water_'+key,waterMaterial,{cityWaterSurface:true});
+    mesh.visible=false;
     cityRoot.add(mesh); waterChunks++;
   }
   console.info('Prepared Drive for Speed road, sidewalk, and water surfaces:',{roadTriangles,roadChunks,groundTriangles,groundChunks,waterTriangles,waterChunks});
@@ -2996,7 +3354,11 @@ function createDriveForSpeedCollisionSources(root) {
 
   cityCollisionSources = [...wallChunks].map(([key,vertices]) => makeWorldTriangleMesh(vertices,'DriveForSpeed_Building_Walls_'+key,material,{cityWallCollider:true}));
   cityCeilingSources = [...ceilingChunks].map(([key,vertices]) => makeWorldTriangleMesh(vertices,'DriveForSpeed_Camera_Ceilings_'+key,material,{cityCameraCeiling:true}));
-  for(const [key,vertices] of curbGroundChunks)cityRoot.add(makeWorldTriangleMesh(vertices,'DriveForSpeed_Curb_Tops_'+key,curbGroundMaterial,{cityGroundSurface:true,cityCurbSurface:true}));
+  for(const [key,vertices] of curbGroundChunks) {
+    const mesh=makeWorldTriangleMesh(vertices,'DriveForSpeed_Curb_Tops_'+key,curbGroundMaterial,{cityGroundSurface:true,cityCurbSurface:true});
+    mesh.visible=false;
+    cityRoot.add(mesh);
+  }
   if (!sourceMeshes || !wallTriangles) throw new Error('Drive for Speed map contains no usable building wall surfaces.');
   console.info('Prepared Drive for Speed building/block hitboxes, curbs, and tunnel ceilings:',{sourceMeshes,wallColliderCells:cityCollisionSources.length,wallTriangles,cameraCeilingCells:cityCeilingSources.length,ceilingTriangles,curbTopTriangles});
   return {sourceMeshes,wallTriangles,ceilingTriangles,curbTopTriangles};
@@ -3068,6 +3430,199 @@ function buildCityCollisionGrid(root) {
   }
   console.info('Prepared city road samples, water surfaces and building hitboxes:', cityRoadCandidates.length, cityGroundGrid.size, cityWaterSurfaceMeshes.length, cityCollisionCount);
 }
+// --- Rebuilt map hitboxes ----------------------------------------------------
+// The city GLB's wall triangles are merged into axis-aligned wall boxes once at
+// load. Every movement query is a cheap box/footprint overlap test, so nothing
+// raycasts hundreds of triangles per frame and walls behave consistently.
+let cityWallBoxes = [];
+const cityWallBoxGrid = new Map();
+const CITY_WALL_CELL = 16;
+const cityGroundHeightCache = new Map();
+function addWallBox(box) {
+  if (!(box.maxX > box.minX && box.maxZ > box.minZ && box.maxY > box.minY)) return;
+  cityWallBoxes.push(box);
+}
+function indexCityWallBoxes() {
+  cityWallBoxGrid.clear();
+  const cell = CITY_WALL_CELL;
+  cityWallBoxes.forEach((box, index) => {
+    for (let gx = Math.floor(box.minX / cell); gx <= Math.floor(box.maxX / cell); gx++) {
+      for (let gz = Math.floor(box.minZ / cell); gz <= Math.floor(box.maxZ / cell); gz++) {
+        const key = gx + ',' + gz;
+        let bucket = cityWallBoxGrid.get(key);
+        if (!bucket) cityWallBoxGrid.set(key, bucket = []);
+        bucket.push(index);
+      }
+    }
+  });
+}
+// Walls are rasterised from the map's own vertical faces into 0.25-unit
+// occupancy cells, each with the height range of the wall above it. That keeps
+// hitboxes flush with the visible geometry (including oblique facades) instead
+// of approximating buildings with a few big boxes.
+const CITY_WALL_CELL_SIZE = 0.25;
+const cityWallCellGrid = new Map();
+function wallCellKey(cx, cz) { return (cx + 8192) * 16384 + (cz + 8192); }
+function addWallCell(cx, cz, minY, maxY) {
+  const key = wallCellKey(cx, cz);
+  const cell = cityWallCellGrid.get(key);
+  if (cell) {
+    if (minY < cell.minY) cell.minY = minY;
+    if (maxY > cell.maxY) cell.maxY = maxY;
+  } else {
+    cityWallCellGrid.set(key, { cx, cz, minY, maxY });
+  }
+}
+function addWallLine(x1, z1, x2, z2, nx, nz, minY, maxY) {
+  const length = Math.hypot(x2 - x1, z2 - z1);
+  const steps = Math.max(1, Math.ceil(length / 0.1));
+  const size = CITY_WALL_CELL_SIZE;
+  for (let step = 0; step <= steps; step++) {
+    const t = step / steps;
+    const x = x1 + (x2 - x1) * t, z = z1 + (z2 - z1) * t;
+    addWallCell(Math.floor(x / size), Math.floor(z / size), minY, maxY);
+    // Cells just behind the facade keep oblique walls and wall thickness solid.
+    addWallCell(Math.floor((x + nx * 0.16) / size), Math.floor((z + nz * 0.16) / size), minY, maxY);
+    addWallCell(Math.floor((x - nx * 0.16) / size), Math.floor((z - nz * 0.16) / size), minY, maxY);
+  }
+}
+function buildCityWallBoxes() {
+  const started = performance.now();
+  // A reload must not stack the previous map's walls or shop interiors.
+  cityWallCellGrid.clear();
+  cityWallBoxes = [];
+  cityWallBoxGrid.clear();
+  let faces = 0;
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const edgeA = new THREE.Vector3(), edgeB = new THREE.Vector3(), normal = new THREE.Vector3();
+  for (const mesh of cityCollisionSources) {
+    const attribute = mesh.geometry?.attributes?.position;
+    if (!attribute) continue;
+    for (let i = 0; i + 2 < attribute.count; i += 3) {
+      a.fromBufferAttribute(attribute, i).applyMatrix4(mesh.matrixWorld);
+      b.fromBufferAttribute(attribute, i + 1).applyMatrix4(mesh.matrixWorld);
+      c.fromBufferAttribute(attribute, i + 2).applyMatrix4(mesh.matrixWorld);
+      edgeA.subVectors(b, a); edgeB.subVectors(c, a);
+      normal.crossVectors(edgeA, edgeB);
+      const length = normal.length();
+      if (length < 1e-6) continue;
+      normal.divideScalar(length);
+      // Floors, roofs and kerb tops are ground, never walls.
+      if (Math.abs(normal.y) > 0.6) continue;
+      const minY = Math.min(a.y, b.y, c.y), maxY = Math.max(a.y, b.y, c.y);
+      if (maxY - minY < 0.2) continue;
+      // A vertical face projects onto a line in the XZ plane. Anything with real
+      // projected area is a ramp or sloped roof and must not become a wall.
+      const area2 = Math.abs((b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z));
+      if (area2 > 0.55) continue;
+      let bestLength = -1, p1 = 0, p2 = 1;
+      for (const pair of [[0, 1], [1, 2], [2, 0]]) {
+        const points = [a, b, c];
+        const distance = Math.hypot(points[pair[0]].x - points[pair[1]].x, points[pair[0]].z - points[pair[1]].z);
+        if (distance > bestLength) { bestLength = distance; p1 = pair[0]; p2 = pair[1]; }
+      }
+      if (bestLength < 0.05) continue;
+      const points = [a, b, c];
+      const nx = Math.abs(normal.x) >= Math.abs(normal.z) ? (Math.sign(normal.x) || 1) : 0;
+      const nz = Math.abs(normal.x) >= Math.abs(normal.z) ? 0 : (Math.sign(normal.z) || 1);
+      addWallLine(points[p1].x, points[p1].z, points[p2].x, points[p2].z, nx, nz, minY, maxY);
+      faces++;
+    }
+  }
+  cityCollisionCount = cityWallCellGrid.size;
+  console.info('Rebuilt city wall hitboxes:', cityWallCellGrid.size, 'cells of', CITY_WALL_CELL_SIZE, 'units from', faces, 'wall faces in', Math.round(performance.now() - started) + 'ms');
+}
+function forEachWallCell(x, z, radius, visit) {
+  const size = CITY_WALL_CELL_SIZE;
+  for (let cx = Math.floor((x - radius) / size); cx <= Math.floor((x + radius) / size); cx++) {
+    for (let cz = Math.floor((z - radius) / size); cz <= Math.floor((z + radius) / size); cz++) {
+      const cell = cityWallCellGrid.get(wallCellKey(cx, cz));
+      if (cell) visit(cell);
+    }
+  }
+}
+function cityWallCellBlocksPoint(x, z, radius, minY, maxY) {
+  const size = CITY_WALL_CELL_SIZE;
+  let hit = false;
+  forEachWallCell(x, z, radius, (cell) => {
+    if (hit || cell.maxY < minY || cell.minY > maxY) return;
+    if (x + radius < cell.cx * size || x - radius > (cell.cx + 1) * size) return;
+    if (z + radius < cell.cz * size || z - radius > (cell.cz + 1) * size) return;
+    hit = true;
+  });
+  return hit;
+}
+function carveWallBoxesForDoorway(volume, alongAxis) {
+  const size = CITY_WALL_CELL_SIZE;
+  for (let cx = Math.floor(volume.minX / size); cx <= Math.floor(volume.maxX / size); cx++) {
+    for (let cz = Math.floor(volume.minZ / size); cz <= Math.floor(volume.maxZ / size); cz++) {
+      const key = wallCellKey(cx, cz);
+      const cell = cityWallCellGrid.get(key);
+      if (!cell) continue;
+      if (cell.maxY <= volume.maxY) cityWallCellGrid.delete(key);
+      else if (cell.minY < volume.maxY) cell.minY = volume.maxY;
+    }
+  }
+  const kept = [];
+  for (const box of cityWallBoxes) {
+    const overlaps = box.minX < volume.maxX && box.maxX > volume.minX &&
+      box.minZ < volume.maxZ && box.maxZ > volume.minZ &&
+      box.minY < volume.maxY && box.maxY > volume.minY;
+    if (!overlaps) { kept.push(box); continue; }
+    if (alongAxis === 'z') {
+      if (box.minZ < volume.minZ) kept.push({ ...box, maxZ: volume.minZ });
+      if (box.maxZ > volume.maxZ) kept.push({ ...box, minZ: volume.maxZ });
+      if (box.maxY > volume.maxY) kept.push({ ...box, minY: volume.maxY, minZ: Math.max(box.minZ, volume.minZ), maxZ: Math.min(box.maxZ, volume.maxZ) });
+    } else {
+      if (box.minX < volume.minX) kept.push({ ...box, maxX: volume.minX });
+      if (box.maxX > volume.maxX) kept.push({ ...box, minX: volume.maxX });
+      if (box.maxY > volume.maxY) kept.push({ ...box, minY: volume.maxY, minX: Math.max(box.minX, volume.minX), maxX: Math.min(box.maxX, volume.maxX) });
+    }
+  }
+  cityWallBoxes = kept;
+}
+function cityWallBoxesNear(x, z, radius) {
+  const cell = CITY_WALL_CELL;
+  const found = new Set();
+  for (let gx = Math.floor((x - radius) / cell); gx <= Math.floor((x + radius) / cell); gx++) {
+    for (let gz = Math.floor((z - radius) / cell); gz <= Math.floor((z + radius) / cell); gz++) {
+      for (const index of cityWallBoxGrid.get(gx + ',' + gz) || []) found.add(index);
+    }
+  }
+  const boxes = [];
+  for (const index of found) boxes.push(cityWallBoxes[index]);
+  return boxes;
+}
+function cityOrientedRectOverlapsBox(x, z, sin, cos, halfWidth, halfLength, box) {
+  const dx = x - (box.minX + box.maxX) / 2;
+  const dz = z - (box.minZ + box.maxZ) / 2;
+  const boxHalfX = (box.maxX - box.minX) / 2;
+  const boxHalfZ = (box.maxZ - box.minZ) / 2;
+  for (const axis of [[sin, cos], [cos, -sin], [1, 0], [0, 1]]) {
+    const vehicleRadius = halfLength * Math.abs(axis[0] * sin + axis[1] * cos) +
+      halfWidth * Math.abs(axis[0] * cos - axis[1] * sin);
+    const boxRadius = boxHalfX * Math.abs(axis[0]) + boxHalfZ * Math.abs(axis[1]);
+    if (Math.abs(dx * axis[0] + dz * axis[1]) > vehicleRadius + boxRadius) return false;
+  }
+  return true;
+}
+function cityFootprintBlocked(x, z, halfWidth, halfLength, heading, minY, maxY) {
+  const sin = Math.sin(heading), cos = Math.cos(heading);
+  const reach = Math.hypot(halfWidth, halfLength) + 0.4;
+  const size = CITY_WALL_CELL_SIZE;
+  let blocked = false;
+  forEachWallCell(x, z, reach, (cell) => {
+    if (blocked || cell.maxY <= minY || cell.minY >= maxY) return;
+    const box = { minX: cell.cx * size, maxX: (cell.cx + 1) * size, minZ: cell.cz * size, maxZ: (cell.cz + 1) * size };
+    if (cityOrientedRectOverlapsBox(x, z, sin, cos, halfWidth, halfLength, box)) blocked = true;
+  });
+  if (blocked) return true;
+  for (const box of cityWallBoxesNear(x, z, reach)) {
+    if (box.maxY <= minY || box.minY >= maxY) continue;
+    if (cityOrientedRectOverlapsBox(x, z, sin, cos, halfWidth, halfLength, box)) return true;
+  }
+  return false;
+}
 function cityGroundMeshesAt(x, z) {
   const candidates = new Set();
   const cellX = Math.floor(x / CITY_GROUND_CELL);
@@ -3121,6 +3676,14 @@ function cityIsWaterAt(x,z,groundY) {
   return waterY!==null&&(groundY===null||groundY<=waterY+0.25);
 }
 function cityGroundHeightAt(x, z) {
+  // Ground geometry never moves, so sample it once per quarter unit.
+  const key = Math.round(x * 4) + ',' + Math.round(z * 4);
+  if (cityGroundHeightCache.has(key)) return cityGroundHeightCache.get(key);
+  const height = cityGroundHeightAtRaw(x, z);
+  cityGroundHeightCache.set(key, height);
+  return height;
+}
+function cityGroundHeightAtRaw(x, z) {
   const meshes = cityGroundMeshesAt(x, z);
   if (!meshes.length) return null;
   const localWaterY=cityWaterHeightAt(x,z);
@@ -3208,6 +3771,7 @@ function showCityRecoveryScreen(titleText, detailText) {
 function respawnCityPlayer() {
   if(!player||!cityRespawnPending)return;
   cityRespawnPending=false;
+  resetCityExtraVehicles();
   cityRespawnCooldown=1.25;
   paused=false;
   if(cityRespawnScreen)cityRespawnScreen.style.display='none';
@@ -3309,6 +3873,43 @@ function cityRoadHeadingAt(candidate, targetHeading = null) {
   }
   return best;
 }
+// A bot only takes a direction its own footprint can follow: on the road mesh
+// and clear of every building collider. Without this the route scorer happily
+// aimed cars at houses.
+function cityBotPathClear(x, z, heading, groundY, mesh, length = 14) {
+  const dirX = Math.sin(heading), dirZ = Math.cos(heading);
+  for (let d = 3; d <= length; d += 3) {
+    if (cityRoadHeightAt({ x: x + dirX * d, z: z + dirZ * d, mesh }) === null) return false;
+  }
+  return !cityBuildingBlocksPath({ x, z }, { x: x + dirX * length, z: z + dirZ * length }, groundY, mesh);
+}
+function cityBotRoadRun(x, z, heading, mesh, limit = 24) {
+  let length = 0;
+  for (let d = 1; d <= limit; d += 1) {
+    if (cityRoadHeightAt({ x: x + Math.sin(heading) * d, z: z + Math.cos(heading) * d, mesh }) === null) break;
+    length = d;
+  }
+  return length;
+}
+function cityBotRouteHeading(x, z, mesh, groundY, preferred = null) {
+  let best = null;
+  for (let step = 0; step < 16; step++) {
+    const heading = step * Math.PI / 8;
+    if (!cityBotPathClear(x, z, heading, groundY, mesh, 10)) continue;
+    let length = 0;
+    for (let d = 4; d <= 48; d += 4) {
+      if (cityRoadHeightAt({ x: x + Math.sin(heading) * d, z: z + Math.cos(heading) * d, mesh }) === null) break;
+      length = d;
+    }
+    if (length < 8) continue;
+    // Strongly prefer the smallest turn: scoring pure road length made cars
+    // pick a U-turn every time they re-routed, so they circled in place.
+    const turn = preferred === null ? 0 : Math.cos(heading - preferred) * 45;
+    const score = length + turn;
+    if (!best || score > best.score) best = { heading, score };
+  }
+  return best ? best.heading : null;
+}
 function nearestCityRoadCandidate(x, z, minDistance = 0, maxDistance = Infinity, avoid = []) {
   const nearby = [];
   for (const candidate of cityRoadCandidates) {
@@ -3329,69 +3930,107 @@ function nearestCityRoadCandidate(x, z, minDistance = 0, maxDistance = Infinity,
 }
 function cityPositionBlocked(x, z, groundY = citySpawnPosition.y) {
   const radius = 2.35;
-  const minCellX = Math.floor((x - radius) / CITY_COLLISION_CELL);
-  const maxCellX = Math.floor((x + radius) / CITY_COLLISION_CELL);
-  const minCellZ = Math.floor((z - radius) / CITY_COLLISION_CELL);
-  const maxCellZ = Math.floor((z + radius) / CITY_COLLISION_CELL);
-  const candidates = new Set();
-  for (let gx = minCellX; gx <= maxCellX; gx++) for (let gz = minCellZ; gz <= maxCellZ; gz++) {
-    for (const collider of cityCollisionGrid.get(gx + ',' + gz) || []) {
-      if (collider.maxY < groundY + 0.15 || collider.minY > groundY + 2.4) continue;
-      if (x + radius < collider.minX || x - radius > collider.maxX || z + radius < collider.minZ || z - radius > collider.maxZ) continue;
-      candidates.add(collider.mesh);
-    }
-  }
-  if (!candidates.size) return false;
-
-  const meshes = [...candidates];
-  cityCollisionRaycaster.far = radius;
-  cityCollisionRaycaster.ray.origin.set(x, groundY + 0.95, z);
-  for (const direction of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]]) {
-    cityCollisionRaycaster.ray.direction.set(direction[0],0,direction[2]);
-    if (cityCollisionRaycaster.intersectObjects(meshes, false).length) return true;
+  const minY = groundY + 0.2, maxY = groundY + 2.4;
+  if (cityWallCellBlocksPoint(x, z, radius, minY, maxY)) return true;
+  for (const box of cityWallBoxesNear(x, z, radius)) {
+    if (box.maxY < minY || box.minY > maxY) continue;
+    if (x + radius < box.minX || x - radius > box.maxX || z + radius < box.minZ || z - radius > box.maxZ) continue;
+    return true;
   }
   return false;
 }
-function cityBuildingBlocksPath(start, end, groundY, vehicle = null) {
-  const dx = end.x - start.x, dz = end.z - start.z;
-  const distance = Math.hypot(dx,dz);
-  if (distance < 0.025) return cityPositionBlocked(end.x,end.z,groundY);
-  const dirX = dx / distance, dirZ = dz / distance;
-  const halfWidth=Math.max(0.12,vehicle?.userData?.collisionHalfWidth??0.85);
-  const halfLength=Math.max(0.2,vehicle?.userData?.collisionHalfLength??2.1);
-  const halfHeight=Math.max(0.2,vehicle?.userData?.collisionHalfHeight??0.9);
-  const footprintRadius=Math.hypot(halfWidth,halfLength)+0.12;
-  const reach = distance + 0.08;
-  const minX = Math.min(start.x,end.x) - footprintRadius, maxX = Math.max(start.x,end.x) + footprintRadius;
-  const minZ = Math.min(start.z,end.z) - footprintRadius, maxZ = Math.max(start.z,end.z) + footprintRadius;
-  const heading=vehicle?.rotation?.y??Math.atan2(dirX,dirZ);
-  const forwardX=Math.sin(heading),forwardZ=Math.cos(heading);
-  const sideX=Math.cos(heading),sideZ=-Math.sin(heading);
-  const rayY=groundY+0.12+(vehicle?halfHeight:0.9);
-  const bodyTop=groundY+(vehicle?0.18+halfHeight*2:2.4);
-  const candidates = new Set();
-  for (let gx = Math.floor(minX/CITY_COLLISION_CELL); gx <= Math.floor(maxX/CITY_COLLISION_CELL); gx++) {
-    for (let gz = Math.floor(minZ/CITY_COLLISION_CELL); gz <= Math.floor(maxZ/CITY_COLLISION_CELL); gz++) {
-      for (const collider of cityCollisionGrid.get(gx + ',' + gz) || []) {
-        if (collider.maxY < groundY + 0.12 || collider.minY > bodyTop) continue;
-        if (maxX < collider.minX || minX > collider.maxX || maxZ < collider.minZ || minZ > collider.maxZ) continue;
-        candidates.add(collider.mesh);
-      }
+// Slide a body along a wall: project the motion onto the wall's tangent plane
+// instead of rejecting it, so glancing hits keep momentum and square hits stop.
+function cityWallSlideMove(from, moveX, moveZ, groundY, vehicle) {
+  const halfWidth = Math.max(0.12, vehicle?.userData?.collisionHalfWidth ?? 0.5);
+  const halfLength = Math.max(0.16, vehicle?.userData?.collisionHalfLength ?? 0.9);
+  const halfHeight = Math.max(0.2, vehicle?.userData?.collisionHalfHeight ?? 0.6);
+  const heading = vehicle?.rotation?.y ?? Math.atan2(moveX, moveZ);
+  const minY = groundY + 0.06;
+  const maxY = groundY + Math.max(0.55, halfHeight * 2);
+  const target = { x: from.x + moveX, z: from.z + moveZ };
+  if (!cityBuildingBlocksPath(from, target, groundY, vehicle)) return { x: target.x, z: target.z, slide: 1 };
+  const sin = Math.sin(heading), cos = Math.cos(heading);
+  const size = CITY_WALL_CELL_SIZE;
+  const reach = Math.hypot(halfWidth, halfLength) + 0.45;
+  const moveLength = Math.hypot(moveX, moveZ) || 1;
+  let nx = 0, nz = 0, best = 0;
+  const probe = (x, z) => {
+    forEachWallCell(x, z, reach, (cell) => {
+      if (cell.maxY <= minY || cell.minY >= maxY) return;
+      const box = { minX: cell.cx * size, maxX: (cell.cx + 1) * size, minZ: cell.cz * size, maxZ: (cell.cz + 1) * size };
+      if (!cityOrientedRectOverlapsBox(x, z, sin, cos, halfWidth, halfLength, box)) return;
+      const dx = x - (box.minX + box.maxX) / 2;
+      const dz = z - (box.minZ + box.maxZ) / 2;
+      const axisX = Math.abs(dx) >= Math.abs(dz);
+      const cx = axisX ? (dx < 0 ? -1 : 1) : 0;
+      const cz = axisX ? 0 : (dz < 0 ? -1 : 1);
+      const oppose = -(cx * moveX + cz * moveZ) / moveLength;
+      if (oppose > best) { best = oppose; nx = cx; nz = cz; }
+    });
+  };
+  probe(target.x, target.z);
+  probe(from.x + moveX * 0.5, from.z + moveZ * 0.5);
+  if (best <= 0.02) return { x: from.x, z: from.z, slide: 0 };
+  const intoWall = Math.min(0, moveX * nx + moveZ * nz);
+  const slideX = moveX - intoWall * nx;
+  const slideZ = moveZ - intoWall * nz;
+  const nx2 = from.x + slideX + nx * 0.03;
+  const nz2 = from.z + slideZ + nz * 0.03;
+  if (cityBuildingBlocksPath(from, { x: nx2, z: nz2 }, groundY, vehicle)) return { x: from.x, z: from.z, slide: 0 };
+  return { x: nx2, z: nz2, slide: Math.min(1, Math.hypot(slideX, slideZ) / moveLength) };
+}
+function cityWallPushOut(vehicle, x, z, heading, groundY) {
+  const halfWidth = Math.max(0.12, vehicle?.userData?.collisionHalfWidth ?? 0.5);
+  const halfLength = Math.max(0.16, vehicle?.userData?.collisionHalfLength ?? 0.9);
+  const halfHeight = Math.max(0.2, vehicle?.userData?.collisionHalfHeight ?? 0.6);
+  const minY = groundY + 0.06, maxY = groundY + Math.max(0.55, halfHeight * 2);
+  const sin = Math.sin(heading), cos = Math.cos(heading);
+  const extX = Math.abs(halfLength * sin) + Math.abs(halfWidth * cos);
+  const extZ = Math.abs(halfLength * cos) + Math.abs(halfWidth * sin);
+  const size = CITY_WALL_CELL_SIZE;
+  const reach = Math.hypot(halfWidth, halfLength) + 0.45;
+  let pushX = 0, pushZ = 0;
+  forEachWallCell(x, z, reach, (cell) => {
+    if (cell.maxY <= minY || cell.minY >= maxY) return;
+    const box = { minX: cell.cx * size, maxX: (cell.cx + 1) * size, minZ: cell.cz * size, maxZ: (cell.cz + 1) * size };
+    if (!cityOrientedRectOverlapsBox(x, z, sin, cos, halfWidth, halfLength, box)) return;
+    const dx = x - (box.minX + box.maxX) / 2;
+    const dz = z - (box.minZ + box.maxZ) / 2;
+    const penX = extX + size / 2 - Math.abs(dx);
+    const penZ = extZ + size / 2 - Math.abs(dz);
+    if (penX <= 0 || penZ <= 0) return;
+    if (penX < penZ) {
+      const move = (dx < 0 ? -1 : 1) * (penX + 0.03);
+      if (Math.abs(move) > Math.abs(pushX)) pushX = move;
+    } else {
+      const move = (dz < 0 ? -1 : 1) * (penZ + 0.03);
+      if (Math.abs(move) > Math.abs(pushZ)) pushZ = move;
     }
-  }
-  if (!candidates.size) return false;
-  const meshes = [...candidates];
-  cityCollisionRaycaster.near = 0.02;
-  cityCollisionRaycaster.far = reach;
-  const footprintSamples=[[-halfLength,-halfWidth],[-halfLength,halfWidth],[0,0],[halfLength,-halfWidth],[halfLength,halfWidth]];
-  for(const [forwardOffset,sideOffset] of footprintSamples) {
-    cityCollisionRaycaster.ray.origin.set(
-      start.x+forwardX*forwardOffset+sideX*sideOffset-dirX*0.03,
-      rayY,
-      start.z+forwardZ*forwardOffset+sideZ*sideOffset-dirZ*0.03
-    );
-    cityCollisionRaycaster.ray.direction.set(dirX,0,dirZ);
-    if (cityCollisionRaycaster.intersectObjects(meshes, false).some((hit) => hit.distance <= reach)) return true;
+  });
+  if (!pushX && !pushZ) return null;
+  const magnitude = Math.hypot(pushX, pushZ);
+  const limit = 0.6;
+  if (magnitude > limit) { pushX *= limit / magnitude; pushZ *= limit / magnitude; }
+  return { x: pushX, z: pushZ };
+}
+function cityBuildingBlocksPath(start, end, groundY, vehicle = null) {
+  const halfWidth = Math.max(0.12, vehicle?.userData?.collisionHalfWidth ?? 0.5);
+  const halfLength = Math.max(0.16, vehicle?.userData?.collisionHalfLength ?? 0.9);
+  const halfHeight = Math.max(0.2, vehicle?.userData?.collisionHalfHeight ?? 0.6);
+  const heading = vehicle?.rotation?.y ?? Math.atan2(end.x - start.x, end.z - start.z);
+  const minY = groundY + 0.06;
+  const maxY = groundY + Math.max(0.55, halfHeight * 2);
+  const distance = Math.hypot(end.x - start.x, end.z - start.z);
+  if (distance < 0.001) return cityFootprintBlocked(end.x, end.z, halfWidth, halfLength, heading, minY, maxY);
+  // Step along the sweep in increments smaller than the body length so fast
+  // vehicles cannot tunnel through a wall between frames.
+  const steps = Math.max(1, Math.ceil(distance / Math.max(0.2, halfLength * 0.6)));
+  for (let step = 1; step <= steps; step++) {
+    const t = step / steps;
+    const x = start.x + (end.x - start.x) * t;
+    const z = start.z + (end.z - start.z) * t;
+    if (cityFootprintBlocked(x, z, halfWidth, halfLength, heading, minY, maxY)) return true;
   }
   return false;
 }
@@ -3409,11 +4048,19 @@ function failCityMapLoad(error) {
   cityWaterMeshGrid.clear();
   cityRoadCandidates = [];
   cityWaterSurfaceMeshes = [];
+  cityWallBoxes = [];
+  cityWallBoxGrid.clear();
+  cityWallCellGrid.clear();
+  cityGroundHeightCache.clear();
   cityVegetationChunks = [];
   cityVegetationCullTimer = 0;
   cityCameraHeight = 0;
   if (cityRoot?.parent) cityRoot.parent.remove(cityRoot);
   cityRoot = null;
+  cityRenderTiles = [];
+  cityRenderAlwaysCount = 0;
+  cityRenderStreamTimer = 0;
+  cityRenderFirstFill = true;
   console.error('Drive for Speed city GLB could not be prepared:', error);
   finishLoadingScreen();
 }
@@ -3428,9 +4075,27 @@ function createOpenCityWorld() {
   cityRoot = new THREE.Group();
   cityRoot.name = 'drive_for_speed_city_map';
   scene.add(cityRoot);
+  cityRenderTiles = [];
+  cityRenderAlwaysCount = 0;
+  cityRenderStreamTimer = 0;
 
-  const mapUrl = './assets/drive-for-speed-city.glb';
-  gltfLoader.load(mapUrl, (gltf) => {
+  // The city GLB is 18 MB, which is over the Sites per-file upload limit, so
+  // the hosted build loads it from the repository's raw host (CORS enabled).
+  // The local copy is still preferred for offline development.
+  const localMapFirst = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const CITY_MAP_URLS = localMapFirst ? [
+    './assets/drive-for-speed-city.glb',
+    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/main/assets/drive-for-speed-city.glb'
+  ] : [
+    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/main/assets/drive-for-speed-city.glb',
+    './assets/drive-for-speed-city.glb'
+  ];
+  const loadCityMap = (sourceIndex) => {
+    if (sourceIndex >= CITY_MAP_URLS.length) {
+      failCityMapLoad(new Error('No city map source responded'));
+      return;
+    }
+    gltfLoader.load(CITY_MAP_URLS[sourceIndex], (gltf) => {
     try {
       const map = gltf.scene;
       map.name = 'Drive_For_Speed_City';
@@ -3455,6 +4120,9 @@ function createOpenCityWorld() {
       });
       cityRoot.add(map);
       map.updateMatrixWorld(true);
+      // Simplify buildings once, before the wall hitboxes are rasterised, so the
+      // collision cells follow the exact geometry that is drawn on screen.
+      decimateCityTileMeshes(map);
 
       const surfaceStats = createDriveForSpeedRoadWaterSurfaces(map);
       if (surfaceStats.roadTriangles < 100 || surfaceStats.waterTriangles < 1) {
@@ -3468,8 +4136,19 @@ function createOpenCityWorld() {
         bounds.setFromObject(object);
         cityVegetationChunks.push({mesh:object,center:bounds.getCenter(new THREE.Vector3())});
       });
+      decimateCityVegetation(0.35 / mapScale);
 
       buildCityCollisionGrid(cityRoot);
+      cityGroundHeightCache.clear();
+      buildCityMinimapMap(map);
+      try {
+        buildCityWallBoxes();
+      } catch (hitboxError) {
+        console.warn('City wall hitboxes could not be rebuilt:', hitboxError);
+        cityWallBoxes = [];
+        cityWallBoxGrid.clear();
+        cityWallCellGrid.clear();
+      }
       cityCameraHeight=0;
       const spawn = findCityRoadsideSpawn(cityRoot);
       if (!spawn || !cityRoadCandidates.length) {
@@ -3482,6 +4161,7 @@ function createOpenCityWorld() {
       }
 
       citySpawnPosition.copy(spawn);
+      buildCityRenderTiles(map);
       cityWorldReady = true;
       cityWorldLoading = false;
       cityMapLoadFinished = true;
@@ -3505,25 +4185,115 @@ function createOpenCityWorld() {
         spawn:citySpawnPosition.toArray(),
         spawnHeading:citySpawnHeading
       });
+      // Show the menu first, then fit the boats, plane and shop entrances.
+      // Placing them synchronously used to stall the loader on this map.
       finishLoadingScreen();
+      window.setTimeout(() => {
+        try {
+          spawnCitySpecialVehicles();
+          createMapDoorwayBuildings();
+        } catch (extrasError) {
+          console.warn('Extra city vehicles or enterable buildings could not be placed:', extrasError);
+        }
+        indexCityWallBoxes();
+        cityGroundHeightCache.clear();
+      }, 50);
     } catch (error) {
       failCityMapLoad(error);
     }
-  }, (event) => {
-    if (event.total) $('loading-message').textContent = 'Loading Drive for Speed city streets… ' + Math.round(event.loaded/event.total*100) + '%';
-  }, failCityMapLoad);
-}function createCityTrafficModel(fallbackColor,style=0) {
+    }, (event) => {
+      if (event.total) $('loading-message').textContent = 'Loading Drive for Speed city streets… ' + Math.round(event.loaded/event.total*100) + '%';
+    }, (error) => {
+      console.warn('City map source failed, trying the next one:', CITY_MAP_URLS[sourceIndex], error);
+      loadCityMap(sourceIndex + 1);
+    });
+  };
+  loadCityMap(0);
+}// One-draw-call stand-in for a distant traffic car. Vertex colours carry the
+// paint, glass and tyre tints so the whole proxy is a single material batch.
+const trafficProxyMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.58, metalness: 0.24 });
+function createTrafficProxy(color) {
+  const paint = new THREE.Color(color);
+  const glass = new THREE.Color(0x121a22);
+  const tyre = new THREE.Color(0x0b0f12);
+  const parts = [];
+  const addPart = (geometry, x, y, z, tint) => {
+    const part = geometry.toNonIndexed();
+    geometry.dispose();
+    part.translate(x, y, z);
+    const count = part.getAttribute('position').count;
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      colors[i * 3] = tint.r; colors[i * 3 + 1] = tint.g; colors[i * 3 + 2] = tint.b;
+    }
+    part.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    if (!part.getAttribute('normal')) part.computeVertexNormals();
+    for (const name of Object.keys(part.attributes)) {
+      if (name !== 'position' && name !== 'normal' && name !== 'color') part.deleteAttribute(name);
+    }
+    part.clearGroups();
+    parts.push(part);
+  };
+  addPart(new THREE.BoxGeometry(0.66, 0.26, 1.5), 0, 0.23, 0, paint);
+  addPart(new THREE.BoxGeometry(0.58, 0.22, 0.78), 0, 0.45, -0.04, glass);
+  for (const x of [-0.31, 0.31]) {
+    for (const z of [-0.48, 0.48]) addPart(new THREE.BoxGeometry(0.1, 0.22, 0.26), x, 0.11, z, tyre);
+  }
+  const merged = mergeGeometries(parts, false);
+  for (const part of parts) part.dispose();
+  const proxy = new THREE.Mesh(merged || new THREE.BufferGeometry(), trafficProxyMaterial);
+  proxy.name = 'traffic_proxy';
+  proxy.userData.trafficLowDetail = true;
+  proxy.visible = false;
+  return proxy;
+}
+function attachTrafficDetailLod(vehicle, color) {
+  if (!vehicle || vehicle.userData.detailGroup) return vehicle;
+  const detail = new THREE.Group();
+  detail.name = 'traffic_detail';
+  for (const child of [...vehicle.children]) {
+    if (child.userData.isGroundShadow || child.userData.trafficLowDetail) continue;
+    detail.add(child);
+  }
+  vehicle.add(detail);
+  vehicle.userData.detailGroup = detail;
+  const proxy = createTrafficProxy(color);
+  vehicle.add(proxy);
+  vehicle.userData.lowDetail = proxy;
+  return vehicle;
+}
+function setPlayerInteriorVisible(visible) {
+  const meshes = player?.userData?.interiorMeshes;
+  if (!meshes || !meshes.length) return;
+  for (const mesh of meshes) if (mesh.visible !== visible) mesh.visible = visible;
+}
+function updateCityTrafficLod(mesh, distance) {
+  const detail = mesh?.userData?.detailGroup;
+  if (!detail) return;
+  const close = distance <= CITY_TRAFFIC_DETAIL_DISTANCE;
+  if (detail.visible !== close) detail.visible = close;
+  const proxy = mesh.userData.lowDetail;
+  if (proxy && proxy.visible === close) proxy.visible = !close;
+}
+function createCityTrafficModel(fallbackColor,style=0) {
   const fleet=activeTrafficVehicles?.length?activeTrafficVehicles:trafficVehicles;
-  if(!fleet.length)return matchBotVehicleToPlayerSize(createCar(fallbackColor,false,style));
+  if(!fleet.length){
+    // Traffic only ever uses its own NPC fleet GLB. If that asset is missing,
+    // fall back to a plain procedural car instead of cloning the player's
+    // 650k-triangle Lexus, which made traffic look identical to the player.
+    return matchBotVehicleToPlayerSize(createCar(fallbackColor,false,style));
+  }
   const source=fleet[Math.floor(Math.random()*fleet.length)];
   const vehicle=source.clone(true);
+  hideVehicleInteriorMeshes(vehicle);
   vehicle.userData.wheels=getTrafficWheels(vehicle);
   vehicle.userData.collisionHalfWidth=source.userData.collisionHalfWidth||1.05*VEHICLE_SIZE_SCALE;
   vehicle.userData.collisionHalfLength=source.userData.collisionHalfLength||2.1*VEHICLE_SIZE_SCALE;
   vehicle.userData.collisionHalfHeight=source.userData.collisionHalfHeight||0.96*VEHICLE_SIZE_SCALE;
   vehicle.userData.isImportedCityModel=true;
   attachVehicleGroundShadow(vehicle);
-  return matchBotVehicleToPlayerSize(vehicle);
+  matchBotVehicleToPlayerSize(vehicle);
+  return attachTrafficDetailLod(vehicle, fallbackColor);
 }
 function spawnCityTraffic() {
   if(cityTraffic.length>=CITY_TRAFFIC_LIMIT)return;
@@ -3537,9 +4307,14 @@ function spawnCityTraffic() {
     const reverse=route.heading+Math.PI;
     if(cityRoadHeightAt({x:road.x+Math.sin(reverse)*8,z:road.z+Math.cos(reverse)*8,mesh:road.mesh})!==null)heading=reverse;
   }
-  const mesh=createCityTrafficModel([0xd9dfe2,0x273b52,0x7b858b,0x9b3f32,0xe0e0d8][Math.floor(Math.random()*5)],Math.floor(Math.random()*4));
   const groundY=cityRoadHeightAt(road);
   if(groundY===null)return;
+  if(!cityBotPathClear(road.x,road.z,heading,groundY,road.mesh,12)) {
+    const clearHeading=cityBotRouteHeading(road.x,road.z,road.mesh,groundY,heading);
+    if(clearHeading===null)return;
+    heading=clearHeading;
+  }
+  const mesh=createCityTrafficModel([0xd9dfe2,0x273b52,0x7b858b,0x9b3f32,0xe0e0d8][Math.floor(Math.random()*5)],Math.floor(Math.random()*4));
   mesh.position.set(road.x,groundY+0.12,road.z);
   mesh.rotation.y=heading;
   scene.add(mesh);
@@ -3616,7 +4391,9 @@ function cityVehicleCollision(mesh, other, speed) {
 }
 function recoilCityPlayer(impactSpeed,damage=3) {
   const recoilSpeed=Math.min(9,Math.max(2.4,impactSpeed*0.36));
-  citySpeedMps=-Math.sign(citySpeedMps||1)*recoilSpeed;
+  if (cityPilotedKind==='boat') boatSpeedMps=-Math.sign(boatSpeedMps||1)*Math.min(4,recoilSpeed*0.55);
+  else if (cityPilotedKind==='plane') { planeSpeedMps=Math.max(0,planeSpeedMps*0.35); if(!planeGrounded) planeVerticalSpeed=Math.min(planeVerticalSpeed,0); }
+  else citySpeedMps=-Math.sign(citySpeedMps||1)*recoilSpeed;
   cityDriftSlip*= -0.25;
   cityImpactBounce=Math.max(cityImpactBounce,THREE.MathUtils.clamp(impactSpeed/16,0.25,1));
   cameraShake=Math.max(cameraShake,THREE.MathUtils.clamp(0.28+impactSpeed*0.045,0.35,1.25));
@@ -3655,39 +4432,148 @@ function advanceCityRoadVehicle(unit,speed,dt,targetHeading=null) {
   const oldX=mesh.position.x,oldZ=mesh.position.z;
   unit.turnCooldown=(unit.turnCooldown||0)-dt;
   let heading=unit.heading??mesh.rotation.y;
+  const currentGround=cityRoadHeightAt({x:oldX,z:oldZ,mesh:unit.roadMesh})??citySafeGroundY(oldX,oldZ);
   if(unit.turnCooldown<=0) {
-    const route=cityRoadHeadingAt({x:oldX,z:oldZ,mesh:unit.roadMesh},targetHeading??heading);
-    if(route)unit.routeHeading=route.heading;
-    unit.turnCooldown=0.72+Math.random()*0.22;
+    if(targetHeading===null) {
+      // Traffic holds its lane until the road ahead is really blocked; picking a
+      // fresh compass direction every tick made cars circle in place.
+      if(!cityBotPathClear(oldX,oldZ,unit.routeHeading??heading,currentGround,unit.roadMesh,10)) {
+        const routeHeading=cityBotRouteHeading(oldX,oldZ,unit.roadMesh,currentGround,heading);
+        if(routeHeading!==null)unit.routeHeading=routeHeading;
+      }
+    } else {
+      const routeHeading=cityBotRouteHeading(oldX,oldZ,unit.roadMesh,currentGround,targetHeading);
+      if(routeHeading!==null)unit.routeHeading=routeHeading;
+    }
+    unit.turnCooldown=1.1+Math.random()*0.3;
   }
   const desired=unit.routeHeading??targetHeading??heading;
+  const turnDemand=Math.abs(Math.atan2(Math.sin(desired-heading),Math.cos(desired-heading)));
+  // Slow down for a pending corner so a fast car cannot overshoot the road.
+  const stepSpeed=speed*Math.max(0.22,1-turnDemand*0.55);
   const turn=THREE.MathUtils.clamp(Math.atan2(Math.sin(desired-heading),Math.cos(desired-heading)),-1.35*dt,1.35*dt);
   heading+=turn;
-  let nextX=oldX+Math.sin(heading)*speed*dt;
-  let nextZ=oldZ+Math.cos(heading)*speed*dt;
+  let nextX=oldX+Math.sin(heading)*stepSpeed*dt;
+  let nextZ=oldZ+Math.cos(heading)*stepSpeed*dt;
   let roadY=cityRoadHeightAt({x:nextX,z:nextZ,mesh:unit.roadMesh});
   if(roadY===null) {
-    const route=cityRoadHeadingAt({x:oldX,z:oldZ,mesh:unit.roadMesh},targetHeading??heading);
-    if(route)unit.routeHeading=route.heading;
+    // The step left the asphalt (usually a sharp corner): aim at the nearest
+    // heading that still has road under it instead of stopping dead.
+    let bestHeading=heading,bestRun=0;
+    for(let step=0;step<16;step++) {
+      const candidate=step*Math.PI/8;
+      const run=cityBotRoadRun(oldX,oldZ,candidate,unit.roadMesh,24);
+      if(run>bestRun){bestRun=run;bestHeading=candidate;}
+    }
+    if(bestRun>=3)unit.routeHeading=bestHeading;
     const desiredRoute=unit.routeHeading??heading;
     heading+=THREE.MathUtils.clamp(Math.atan2(Math.sin(desiredRoute-heading),Math.cos(desiredRoute-heading)),-1.35*dt,1.35*dt);
-    nextX=oldX+Math.sin(heading)*speed*dt;
-    nextZ=oldZ+Math.cos(heading)*speed*dt;
+    nextX=oldX+Math.sin(heading)*stepSpeed*dt;
+    nextZ=oldZ+Math.cos(heading)*stepSpeed*dt;
     roadY=cityRoadHeightAt({x:nextX,z:nextZ,mesh:unit.roadMesh});
   }
   mesh.rotation.y=heading;
   const blocked=roadY===null||cityBuildingBlocksPath({x:oldX,z:oldZ},{x:nextX,z:nextZ},roadY,mesh);
   if(!blocked) {
     mesh.position.set(nextX,roadY+0.12,nextZ);
+    unit.blockedTime=0;
+    unit.stuckTime=0;
   } else {
     unit.turnCooldown=0;
     unit.speed=THREE.MathUtils.damp(unit.speed||speed,0,5,dt);
+    unit.blockedTime=(unit.blockedTime||0)+dt;
+    unit.stuckTime=(unit.stuckTime||0)+dt;
+    if(unit.blockedTime>0.5) {
+      const routeHeading=cityBotRouteHeading(oldX,oldZ,unit.roadMesh,currentGround,heading);
+      if(routeHeading!==null)unit.routeHeading=routeHeading;
+      unit.blockedTime=0;
+    }
+    // A car pinned against the same wall is moved back onto a clear road
+    // instead of grinding into the building forever.
+    if(unit.stuckTime>3) {
+      const spot=nearestCityRoadCandidate(oldX,oldZ,4,50,[]);
+      if(spot) {
+        const spotY=cityRoadHeightAt(spot);
+        if(spotY!==null) {
+          const clear=cityBotRouteHeading(spot.x,spot.z,spot.mesh,spotY,heading);
+          mesh.position.set(spot.x,spotY+0.12,spot.z);
+          if(clear!==null) { unit.routeHeading=clear; unit.heading=clear; mesh.rotation.y=clear; }
+          unit.blockedTime=0; unit.stuckTime=0; unit.turnCooldown=0; unit.speed=0;
+        }
+      }
+    }
   }
   unit.heading=heading;
   return !blocked;
 }
 let cityMinimap = null;
 let cityMinimapTimer = 0;
+let cityMinimapExpanded = false;
+let cityMinimapMap = null;
+let cityMinimapMapBounds = null;
+
+function applyCityMinimapSize() {
+  if (!cityMinimap) return;
+  const size = cityMinimapExpanded ? 'min(440px, 66vw)' : 'min(176px, 34vw)';
+  cityMinimap.style.width = size;
+  cityMinimap.style.height = size;
+  cityMinimap.style.zIndex = cityMinimapExpanded ? '41' : '40';
+}
+function toggleCityMinimapSize() {
+  cityMinimapExpanded = !cityMinimapExpanded;
+  applyCityMinimapSize();
+  cityMinimapTimer = 0;
+  return cityMinimapExpanded;
+}
+// Bake the city's real road and water surfaces into one north-up image at load,
+// then the HUD crops that image around the player. The old minimap drew a made-up
+// street grid that did not match the map at all.
+function buildCityMinimapMap(root) {
+  if (!root) return;
+  const bounds = new THREE.Box3().setFromObject(root);
+  if (bounds.isEmpty()) return;
+  const width = Math.max(64, Math.ceil(bounds.max.x - bounds.min.x));
+  const height = Math.max(64, Math.ceil(bounds.max.z - bounds.min.z));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#0a1722';
+  ctx.fillRect(0, 0, width, height);
+  // +Z is north on this map, so screen Y runs down from the map's maximum Z.
+  const point = new THREE.Vector3();
+  const drawSurface = (mesh, color) => {
+    const geometry = mesh?.geometry;
+    const position = geometry?.attributes?.position;
+    if (!position) return;
+    const index = geometry.index;
+    const matrix = mesh.matrixWorld;
+    const count = index ? index.count : position.count;
+    if (!count) return;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (let i = 0; i + 2 < count; i += 3) {
+      for (let corner = 0; corner < 3; corner++) {
+        const vertex = index ? index.getX(i + corner) : i + corner;
+        point.fromBufferAttribute(position, vertex).applyMatrix4(matrix);
+        const x = point.x - bounds.min.x;
+        const y = bounds.max.z - point.z;
+        if (corner === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+    }
+    ctx.fill();
+  };
+  for (const mesh of new Set(cityWaterSurfaceMeshes)) drawSurface(mesh, '#1e587e');
+  const roadMeshes = new Set();
+  for (const bucket of cityRoadMeshGrid.values()) for (const mesh of bucket) roadMeshes.add(mesh);
+  for (const mesh of roadMeshes) drawSurface(mesh, 'rgba(172,185,194,.86)');
+  cityMinimapMap = canvas;
+  cityMinimapMapBounds = { minX: bounds.min.x, maxX: bounds.max.x, minZ: bounds.min.z, maxZ: bounds.max.z };
+  cityMinimapTimer = 0;
+  console.info('Prepared city minimap from road and water geometry:', { width, height, roads: roadMeshes.size });
+}
 function updateCityMinimap(dt) {
   cityMinimapTimer -= dt;
   if (cityMinimapTimer > 0) return;
@@ -3695,79 +4581,85 @@ function updateCityMinimap(dt) {
   if (!cityMinimap) {
     cityMinimap = document.createElement('canvas');
     cityMinimap.id = 'city-minimap';
-    cityMinimap.width = 192;
-    cityMinimap.height = 192;
+    cityMinimap.width = 512;
+    cityMinimap.height = 512;
     Object.assign(cityMinimap.style, {
-      position: 'fixed', top: '14px', right: '14px', width: 'min(176px, 34vw)',
-      height: 'min(176px, 34vw)', zIndex: '40', borderRadius: '12px',
+      position: 'fixed', top: '14px', right: '14px',
+      zIndex: '40', borderRadius: '12px',
       border: '2px solid rgba(220,235,245,.72)', background: 'rgba(5,12,20,.88)',
       boxShadow: '0 5px 22px rgba(0,0,0,.42)', pointerEvents: 'none'
     });
     document.body.appendChild(cityMinimap);
+    applyCityMinimapSize();
   }
   const ctx = cityMinimap.getContext('2d');
   if (!ctx || !player) return;
-  const cx = 96, cy = 96, scale = 0.39, heading = cityHeading;
-  ctx.clearRect(0, 0, 192, 192);
-  ctx.fillStyle = 'rgba(7,17,27,.94)';
-  ctx.fillRect(0, 0, 192, 192);
-  ctx.strokeStyle = 'rgba(120,150,165,.22)';
-  ctx.lineWidth = 1;
-  for (const radius of [28, 56, 84]) {
-    ctx.beginPath(); ctx.arc(cx, cy, radius, 0, Math.PI * 2); ctx.stroke();
+  const size = cityMinimap.width, centre = size / 2;
+  const heading = cityHeading;
+  const viewRadius = cityMinimapExpanded ? 340 : 150;
+  const pixelsPerUnit = size / (viewRadius * 2);
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = 'rgba(7,17,27,.96)';
+  ctx.fillRect(0, 0, size, size);
+  if (cityMinimapMap && cityMinimapMapBounds) {
+    const bounds = cityMinimapMapBounds;
+    const sourceX = player.position.x - viewRadius - bounds.minX;
+    const sourceY = bounds.maxZ - player.position.z - viewRadius;
+    const sourceSize = viewRadius * 2;
+    ctx.drawImage(cityMinimapMap, sourceX, sourceY, sourceSize, sourceSize, 0, 0, size, size);
+    // Fade the crop's edges into the HUD frame.
+    const fade = ctx.createRadialGradient(centre, centre, size * 0.32, centre, centre, size * 0.52);
+    fade.addColorStop(0, 'rgba(5,12,20,0)');
+    fade.addColorStop(1, 'rgba(5,12,20,.5)');
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, size, size);
   }
-  // Faint street grid, rotated so the player's direction always points up.
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(-heading);
-  ctx.strokeStyle = 'rgba(160,180,190,.18)';
-  ctx.lineWidth = 5;
-  for (let n = -4; n <= 4; n++) {
-    const p = n * CITY_BLOCK * scale;
-    ctx.beginPath(); ctx.moveTo(p, -100); ctx.lineTo(p, 100); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(-100, p); ctx.lineTo(100, p); ctx.stroke();
-  }
-  ctx.restore();
-  // Police markers are positioned relative to the player and map heading.
+  const marker = (wx, wz, color, label) => {
+    const x = centre + (wx - player.position.x) * pixelsPerUnit;
+    const y = centre - (wz - player.position.z) * pixelsPerUnit;
+    if (x < 4 || y < 4 || x > size - 4 || y > size - 4) return;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, cityMinimapExpanded ? 6 : 4.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.85)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    if (label && cityMinimapExpanded) {
+      ctx.font = 'bold 11px Arial';
+      ctx.fillStyle = color;
+      ctx.fillText(label, x + 7, y - 5);
+    }
+  };
   for (const cop of cityPolice) {
     if (cop.disabled || !cop.mesh) continue;
-    const dx = cop.mesh.position.x - player.position.x;
-    const dz = cop.mesh.position.z - player.position.z;
-    const right = dx * Math.cos(heading) - dz * Math.sin(heading);
-    const forward = dx * Math.sin(heading) + dz * Math.cos(heading);
-    const x = cx + right * scale, y = cy - forward * scale;
-    if (x < 5 || x > 187 || y < 5 || y > 187) continue;
-    ctx.fillStyle = '#ff4b50';
-    ctx.beginPath(); ctx.arc(x, y, 5.2, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.3; ctx.stroke();
+    marker(cop.mesh.position.x, cop.mesh.position.z, '#ff4b50', '');
   }
-  // Drag-race start/finish markers and business locations are shown on the minimap.
-  const drawMapMarker=(wx,wz,color,label)=>{
-    const dx=wx-player.position.x,dz=wz-player.position.z;
-    const right=dx*Math.cos(heading)-dz*Math.sin(heading);
-    const forward=dx*Math.sin(heading)+dz*Math.cos(heading);
-    const x=cx+right*0.20,y=cy-forward*0.20;
-    if(x<7||x>185||y<7||y>185)return;
-    ctx.fillStyle=color;ctx.beginPath();ctx.arc(x,y,5,0,Math.PI*2);ctx.fill();
-    ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.stroke();
-    ctx.font='bold 7px Arial';ctx.fillStyle=color;ctx.fillText(label,x+6,y-5);
-  };
-  drawMapMarker(-0,-520,'#35e69a','RACE');
-  drawMapMarker(0,-220,'#ffd34d','FINISH');
-  for(const place of cityBusinessLocations)drawMapMarker(place.x,place.z,'#ff9b4a','JOB');
-  // Player marker always stays in the middle and points toward the top.
+  marker(0, -520, '#35e69a', 'RACE');
+  marker(0, -220, '#ffd34d', 'FINISH');
+  for (const building of cityEnterableBuildings) marker(building.interior.x, building.interior.z, building.robbed ? '#7d8b93' : '#ff9b4a', building.type === 'BANK' ? 'BANK' : 'SHOP');
+  if (cityBoatRig) marker(cityBoatRig.position.x, cityBoatRig.position.z, '#63d2ff', 'BOAT');
+  if (cityPlaneRig) marker(cityPlaneRig.position.x, cityPlaneRig.position.z, '#ffd166', 'PLANE');
   ctx.save();
-  ctx.translate(cx, cy);
+  ctx.translate(centre, centre);
+  ctx.rotate(heading);
   ctx.fillStyle = '#45d9ff';
   ctx.strokeStyle = '#fff';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(7, 8); ctx.lineTo(0, 4); ctx.lineTo(-7, 8); ctx.closePath();
-  ctx.fill(); ctx.stroke();
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(0, -11); ctx.lineTo(8, 9); ctx.lineTo(0, 4.5); ctx.lineTo(-8, 9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
   ctx.restore();
-  ctx.font = 'bold 10px Arial';
-  ctx.fillStyle = '#45d9ff'; ctx.fillText('YOU', 8, 15);
-  ctx.fillStyle = '#a9c5d5'; ctx.fillText('CITY', 42, 15);
+  ctx.font = 'bold 14px Arial';
+  ctx.fillStyle = '#dcecf5';
+  ctx.fillText('N', centre - 5, 18);
+  ctx.font = 'bold 12px Arial';
+  ctx.fillStyle = 'rgba(205,225,238,.8)';
+  ctx.fillText(cityMinimapExpanded ? 'P · SHRINK' : 'P · ZOOM', 10, size - 12);
 }
+
 function updateCityChaseReasonHud() {
   if(!cityWantedLevel) {
     if(cityChaseReasonHud)cityChaseReasonHud.style.display='none';
@@ -3839,6 +4731,95 @@ function updateDragRace(dt) {
     window.setTimeout(()=>{dragRaceHud.style.display='none';},2500);
   } else dragRaceHud.textContent='DRAG RACE · '+dragRaceTime.toFixed(2)+'s';
 }
+// ---- Streamed city rendering -----------------------------------------------
+// The map is authored as ~100-unit tiles named D4S_Tile_<x>_<z>. Only the
+// tiles around the player are drawn, and they are switched on a few at a time,
+// so the city streams in as chunks instead of holding the whole 1.7M-triangle
+// map in the render list at once.
+const CITY_TILE_LOAD_RADIUS = 185;
+const CITY_TILE_KEEP_RADIUS = 245;
+const CITY_TILE_STREAM_INTERVAL = 0.12;
+const CITY_TILE_LOAD_PER_TICK = 2;
+let cityRenderTiles = [];
+let cityRenderAlwaysCount = 0;
+let cityRenderStreamTimer = 0;
+let cityRenderFirstFill = true;
+
+function setCityRenderTileVisible(tile, visible) {
+  if (tile.loaded === visible) return;
+  tile.loaded = visible;
+  for (const mesh of tile.meshes) mesh.visible = visible;
+}
+
+function buildCityRenderTiles(mapRoot) {
+  cityRenderTiles = [];
+  cityRenderAlwaysCount = 0;
+  cityRenderStreamTimer = 0;
+  cityRenderFirstFill = true;
+  if (!mapRoot?.traverse) return;
+  const buckets = new Map();
+  const box = new THREE.Box3();
+  const center = new THREE.Vector3();
+  mapRoot.traverse((object) => {
+    if (!object.isMesh) return;
+    // Vegetation already streams by distance, and the street, water and ground
+    // surfaces span the whole map, so those always stay drawn.
+    if (/^D4S_Vegetation_/i.test(object.name || '')) return;
+    const match = /^D4S_Tile_(-?\d+)_(-?\d+)_/i.exec(object.name || '');
+    if (!match) { cityRenderAlwaysCount++; return; }
+    box.setFromObject(object);
+    if (box.isEmpty()) { cityRenderAlwaysCount++; return; }
+    box.getCenter(center);
+    const key = match[1] + ',' + match[2];
+    let tile = buckets.get(key);
+    if (!tile) buckets.set(key, tile = { key, x: 0, z: 0, count: 0, meshes: [], loaded: false, distanceSq: 0 });
+    tile.meshes.push(object);
+    tile.x += center.x;
+    tile.z += center.z;
+    tile.count++;
+    object.visible = false;
+  });
+  cityRenderTiles = [...buckets.values()];
+  for (const tile of cityRenderTiles) { tile.x /= tile.count; tile.z /= tile.count; }
+  console.info('Prepared streamed city tiles:', {
+    tiles: cityRenderTiles.length,
+    tileMeshes: cityRenderTiles.reduce((total, tile) => total + tile.meshes.length, 0),
+    alwaysVisible: cityRenderAlwaysCount,
+    loadRadius: CITY_TILE_LOAD_RADIUS
+  });
+  window.__cityTiles = () => cityRenderTiles.map((tile) => ({
+    key: tile.key, loaded: tile.loaded, meshes: tile.meshes.length,
+    x: Number(tile.x.toFixed(1)), z: Number(tile.z.toFixed(1)), distanceSq: Number(tile.distanceSq.toFixed(0))
+  }));
+}
+
+function updateCityRenderTiles(dt) {
+  if (!cityRenderTiles.length) return;
+  cityRenderStreamTimer -= dt;
+  if (cityRenderStreamTimer > 0) return;
+  cityRenderStreamTimer = CITY_TILE_STREAM_INTERVAL;
+  const focus = cityOnFoot && cityAvatar ? cityAvatar.position : player?.position;
+  if (!focus) return;
+  const loadSq = CITY_TILE_LOAD_RADIUS * CITY_TILE_LOAD_RADIUS;
+  const keepSq = CITY_TILE_KEEP_RADIUS * CITY_TILE_KEEP_RADIUS;
+  const pending = [];
+  for (const tile of cityRenderTiles) {
+    const dx = tile.x - focus.x, dz = tile.z - focus.z;
+    tile.distanceSq = dx * dx + dz * dz;
+    if (tile.distanceSq > keepSq) setCityRenderTileVisible(tile, false);
+    else if (tile.distanceSq <= loadSq && !tile.loaded) pending.push(tile);
+  }
+  if (!pending.length) return;
+  pending.sort((a, b) => a.distanceSq - b.distanceSq);
+  // The area the player starts in appears immediately; every later tile arrives
+  // a couple at a time as the car moves, so the map never loads in one burst.
+  if (cityRenderFirstFill) {
+    cityRenderFirstFill = false;
+    for (const tile of pending) setCityRenderTileVisible(tile, true);
+    return;
+  }
+  for (const tile of pending.slice(0, CITY_TILE_LOAD_PER_TICK)) setCityRenderTileVisible(tile, true);
+}
 function updateCityVegetation(dt) {
   if (!cityVegetationChunks.length || !player) return;
   cityVegetationCullTimer -= dt;
@@ -3852,10 +4833,34 @@ function updateCityVegetation(dt) {
     chunk.mesh.visible=dx*dx+dz*dz<=maxDistanceSq;
   }
 }
+let cityStuckTimer=0;
+// Nearest standable ground for a body whose ground path keeps failing. Walks
+// outward until it finds a spot with real ground and no wall, so a car that
+// slipped off the road edge can always be put back on the street.
+function cityRescueToGround(x, z, referenceY) {
+  for (const radius of [0.7, 1.2, 1.8, 2.6, 3.6, 5]) {
+    for (let i = 0; i < 16; i++) {
+      const angle = (i / 16) * Math.PI * 2;
+      const probeX = x + Math.sin(angle) * radius;
+      const probeZ = z + Math.cos(angle) * radius;
+      const probeY = cityGroundHeightAt(probeX, probeZ);
+      if (probeY === null) continue;
+      if (Number.isFinite(referenceY) && Math.abs(probeY - referenceY) > 3.5) continue;
+      if (cityWallCellBlocksPoint(probeX, probeZ, 0.85, probeY + 0.25, probeY + 1.7)) continue;
+      if (!cityGroundPathStatus(x, z, probeX, probeZ, Number.isFinite(referenceY) ? referenceY : probeY).supported) continue;
+      return { x: probeX, z: probeZ, y: probeY };
+    }
+  }
+  return null;
+}
+let cityFootStuckTimer=0;
 function updateOpenCity(dt,stats) {
   cityRespawnCooldown=Math.max(0,cityRespawnCooldown-dt);
   updateCityVegetation(dt);
+  updateCityRenderTiles(dt);
   if(cityOnFoot){updateCityOnFoot(dt);return;}
+  if(cityPilotedKind==='boat'){updateCityBoat(dt,stats);return;}
+  if(cityPilotedKind==='plane'){updateCityAircraft(dt,stats);return;}
   if(!takedownHud) {
     takedownHud=document.createElement('div');
     takedownHud.id='takedown-charge-hud';
@@ -3876,12 +4881,13 @@ function updateOpenCity(dt,stats) {
     showWaterDeathScreen();
     return;
   }
+  const hadGroundUnderCar=oldGroundY!==null;
   if(oldGroundY===null) {
-    player.position.copy(citySpawnPosition);
-    oldGroundY=cityGroundHeightAt(citySpawnPosition.x,citySpawnPosition.z);
-    cityHeading=citySpawnHeading;
-    citySpeedMps=0;
-    cityDriftSlip=0;
+    // No ground triangle under the car (map edge, kerb lip, grass gap). Bleed
+    // the speed rather than zeroing it, and let the rescue below pull it back.
+    oldGroundY=citySafeGroundY(player.position.x,player.position.z);
+    citySpeedMps*=0.6;
+    cityDriftSlip*=0.6;
     citySuspensionVelocity=0;
   }
   const oldRoadY=cityRoadHeightAt({x:player.position.x,z:player.position.z,mesh:CITY_ROAD_SURFACE_MARKER});
@@ -3898,14 +4904,37 @@ function updateOpenCity(dt,stats) {
   cityDriftSlip=THREE.MathUtils.damp(cityDriftSlip,targetDriftSlip,drifting?2.6*weatherGrip:1.45*surfaceGrip,dt);
   cityHeading=THREE.MathUtils.euclideanModulo(cityHeading+Math.PI,Math.PI*2)-Math.PI;
   player.rotation.y=cityHeading-(drifting?steer*0.18:0);
+  // A police shove or a bad spawn can leave the body inside a wall. Ease it out
+  // instead of refusing every move, which is what locked the car in place.
+  let cityWallUnstuck=false;
+  if(cityCollisionCount) {
+    const escape=cityWallPushOut(player,player.position.x,player.position.z,player.rotation.y,oldGroundY??player.position.y-0.12);
+    if(escape){player.position.x+=escape.x;player.position.z+=escape.z;cityWallUnstuck=true;}
+  }
   const direction=new THREE.Vector3(Math.sin(cityHeading),0,Math.cos(cityHeading));
-  const oldPosition=player.position.clone();
-  // Sample the imported city's ground triangles; the old artificial grid does
-  // not match this model's streets.
-  player.position.addScaledVector(direction,citySpeedMps*surfaceFactor*dt);
   const lateral=new THREE.Vector3(Math.cos(cityHeading),0,-Math.sin(cityHeading));
+  const oldPosition=player.position.clone();
   const lateralSpeed=cityDriftSlip*surfaceFactor;
-  player.position.addScaledVector(lateral,lateralSpeed*dt);
+  const moveX=direction.x*citySpeedMps*surfaceFactor*dt+lateral.x*lateralSpeed*dt;
+  const moveZ=direction.z*citySpeedMps*surfaceFactor*dt+lateral.z*lateralSpeed*dt;
+  const collisionGroundY=oldGroundY??player.position.y-0.12;
+  // 0 = clear, 1 = scraped along a wall, 2 = stopped square by a wall.
+  let wallContact=0;
+  const preWallSpeed=citySpeedMps;
+  if(cityCollisionCount&&!cityWallUnstuck&&Math.abs(moveX)+Math.abs(moveZ)>1e-5) {
+    const slide=cityWallSlideMove(oldPosition,moveX,moveZ,collisionGroundY,player);
+    player.position.x=slide.x;
+    player.position.z=slide.z;
+    if(slide.slide<0.999) {
+      // Keep only the momentum that actually travelled along the wall.
+      citySpeedMps*=slide.slide;
+      cityDriftSlip*=slide.slide;
+      wallContact=slide.slide<0.25?2:1;
+    }
+  } else {
+    player.position.x+=moveX;
+    player.position.z+=moveZ;
+  }
   // Check the swept path at short intervals. Unsupported gaps block movement
   // instead of applying gravity, while water still triggers the recovery screen.
   const groundPath=oldGroundY===null
@@ -3913,22 +4942,46 @@ function updateOpenCity(dt,stats) {
     : cityGroundPathStatus(oldPosition.x,oldPosition.z,player.position.x,player.position.z,oldGroundY);
   let playerGroundY=groundPath.groundY;
   if(groundPath.water&&cityRespawnCooldown<=0){showWaterDeathScreen();return;}
-  if(!groundPath.supported) {
+  if(!groundPath.supported||!hadGroundUnderCar) {
     player.position.x=oldPosition.x;
     player.position.z=oldPosition.z;
     playerGroundY=oldGroundY;
-    citySpeedMps=0;
-    cityDriftSlip=0;
+    // Keep some momentum: zeroing it every frame made reverse unable to free a
+    // car sitting on an undrivable lip, which looked like being stuck in place.
+    citySpeedMps*=0.5;
+    cityDriftSlip*=0.5;
     cityFallSpeed=0;
+    cityStuckTimer+=dt;
+    if(cityStuckTimer>0.4) {
+      const rescue=cityRescueToGround(oldPosition.x,oldPosition.z,oldPosition.y-0.12);
+      if(rescue) {
+        player.position.x=rescue.x;
+        player.position.z=rescue.z;
+        playerGroundY=rescue.y;
+        citySpeedMps=0;
+        cityDriftSlip=0;
+      }
+      cityStuckTimer=0;
+    }
+  } else {
+    cityStuckTimer=0;
   }
   // Cast against nearby triangles from the imported city tiles so streets stay
   // clear while building walls still block the player.
-  if (cityCollisionCount && cityBuildingBlocksPath(oldPosition,player.position,playerGroundY??oldPosition.y-0.12,player)) {
-    player.position.x = oldPosition.x;
-    player.position.z = oldPosition.z;
-    const impactSpeed=Math.abs(citySpeedMps);
+  if(wallContact===2) {
+    // Square hit: kill the forward speed (a short bounce above 4 m/s) and shake
+    // the chassis, so the speedo cannot read 30 while the car is pinned.
+    const impactSpeed=Math.abs(preWallSpeed);
+    citySpeedMps=impactSpeed>4?-preWallSpeed*0.14:0;
+    cityDriftSlip*=0.2;
+    player.position.x=oldPosition.x;
+    player.position.z=oldPosition.z;
     playerGroundY=oldGroundY;
-    recoilCityPlayer(impactSpeed,impactSpeed>10?8:3);
+    if(impactSpeed>3) recoilCityPlayer(impactSpeed,impactSpeed>10?8:3);
+  } else if(wallContact===1) {
+    // Scraping: light friction on top of the projection loss above.
+    citySpeedMps*=Math.max(0.6,1-1.2*dt);
+    cityDriftSlip*=Math.max(0.35,1-5*dt);
   }
   cityFallSpeed=0;
   const groundStep=playerGroundY===null?0:playerGroundY-oldGroundY;
@@ -3936,7 +4989,7 @@ function updateOpenCity(dt,stats) {
     citySuspensionVelocity=THREE.MathUtils.clamp(citySuspensionVelocity+groundStep*6,-3,3);
     cityImpactBounce=Math.max(cityImpactBounce,THREE.MathUtils.clamp(Math.abs(groundStep)*1.8,0.08,0.8));
   }
-  const targetRideHeight=(playerGroundY===null?citySpawnPosition.y:playerGroundY)+0.12;
+  const targetRideHeight=(playerGroundY??oldGroundY??citySafeGroundY(player.position.x,player.position.z))+0.12;
   const suspensionAcceleration=(targetRideHeight-player.position.y)*110-citySuspensionVelocity*20;
   citySuspensionVelocity=THREE.MathUtils.clamp(citySuspensionVelocity+suspensionAcceleration*dt,-5,5);
   player.position.y+=citySuspensionVelocity*dt;
@@ -3952,43 +5005,8 @@ function updateOpenCity(dt,stats) {
   cityDistance+=Math.abs(citySpeedMps)*dt;
   score=Math.floor(cityDistance);
   updateDragRace(dt);
-  // Speeding is a fictional in-game offence that builds a wanted level.
-  if(actualSpeed>125) cityLawbreakingTime+=dt;
-  else cityLawbreakingTime=Math.max(0,cityLawbreakingTime-dt*1.4);
-  if(cityLawbreakingTime>2.5) {
-    const previousWantedLevel=cityWantedLevel;
-    cityWantedLevel=Math.min(5,Math.max(cityWantedLevel,1+Math.floor((actualSpeed-125)/35)));
-    if(previousWantedLevel===0&&cityWantedLevel>0)cityWantedReason='SPEEDING OVER 125 KM/H';
-    cityLawbreakingTime=0;
-  }
-  if(!cityCrimeHud) {
-    cityCrimeHud=document.createElement('div');
-    Object.assign(cityCrimeHud.style,{position:'fixed',top:'14px',left:'14px',zIndex:'42',padding:'8px 11px',borderRadius:'8px',background:'rgba(5,12,20,.82)',color:'#fff',font:'bold 13px Arial',pointerEvents:'none'});
-    document.body.appendChild(cityCrimeHud);
-  }
-  cityCrimeHud.style.display=cityWantedLevel?'block':'none';
-  cityCrimeHud.textContent='WANTED '+ '★'.repeat(cityWantedLevel);
-  updateCityChaseReasonHud();
-  cityPoliceSpawnTimer-=dt;
-  if(cityWantedLevel>0 && cityPolice.filter(p=>!p.disabled).length<Math.min(6,cityWantedLevel+1) && cityPoliceSpawnTimer<=0) {
-    spawnCityPolice(); cityPoliceSpawnTimer=5.5;
-  }
-  // Active police cars pursue the player while wanted. The chase cools down after
-  // the player stays below the offence threshold for a while.
-  for(const cop of cityPolice) {
-    if(cop.disabled)continue;
-    const dx=player.position.x-cop.mesh.position.x,dz=player.position.z-cop.mesh.position.z;
-    const desired=Math.atan2(dx,dz);
-    const speed=cityAiSpeed(cop,cityWantedLevel?Math.min(43,29+cityWantedLevel*2)*VEHICLE_SPEED_SCALE:0,dt,false);
-    advanceCityRoadVehicle(cop,speed,dt,desired);
-    if(cityVehicleCollision(player,cop.mesh,Math.abs(citySpeedMps))&&hitCooldown<=0) {
-      recoilCityPlayer(Math.abs(citySpeedMps),4+cityWantedLevel);
-    }
-  }
-  if(cityWantedLevel>0 && cityLawbreakingTime===0 && actualSpeed<85) {
-    cityPoliceSpawnTimer-=dt*0.35;
-    if(cityPoliceSpawnTimer < -18) { cityWantedLevel=0; cityWantedReason=''; updateCityChaseReasonHud(); for(const cop of cityPolice){scene.remove(cop.mesh);cop.disabled=true;} }
-  }
+  updateCityLaw(dt,actualSpeed);
+  updateCityPoliceBoats(dt);
   // Repair kits spawn on the streets and restore the existing health system.
   cityRepairTimer-=dt;
   if(cityRepairTimer<=0&&cityRepairPickups.length<3) {
@@ -4005,27 +5023,7 @@ function updateOpenCity(dt,stats) {
       const toast=$('near-miss');if(toast){toast.textContent='REPAIR KIT · +35% HEALTH';toast.classList.add('show');}
     }
   }
-  // Traffic follows the imported asphalt geometry and turns only when the
-  // road mesh confirms there is pavement ahead.
-  cityTrafficSpawnTimer-=dt;
-  if(cityTraffic.length<CITY_TRAFFIC_TARGET&&cityTrafficSpawnTimer<=0) {
-    spawnCityTraffic();
-    cityTrafficSpawnTimer=0.28;
-  }
-  for(let botIndex=cityTraffic.length-1;botIndex>=0;botIndex--) {
-    const bot=cityTraffic[botIndex];
-    if(Math.hypot(bot.mesh.position.x-player.position.x,bot.mesh.position.z-player.position.z)>330) {
-      scene.remove(bot.mesh);
-      cityTraffic.splice(botIndex,1);
-      continue;
-    }
-    const speed=cityAiSpeed(bot,bot.targetSpeed,dt,true);
-    advanceCityRoadVehicle(bot,speed,dt);
-    for(const wheel of bot.mesh.userData.wheels||[])wheel.rotation.x+=speed*dt;
-    if(cityVehicleCollision(player,bot.mesh,Math.abs(citySpeedMps))) {
-      if(hitCooldown<=0)recoilCityPlayer(Math.abs(citySpeedMps),3);
-    }
-  }
+  updateCityTrafficBots(dt,true);
   // Free-roam mode: no automatic police chase.
   updateCityMinimap(dt);
   updateHealthHudVisibility();
@@ -4034,8 +5032,10 @@ function updateOpenCity(dt,stats) {
   player.getWorldScale(cityCameraWorldScale);
   const scaleY=Math.max(0.001,Math.abs(cityCameraWorldScale.y));
   const scaleZ=Math.max(0.001,Math.abs(cityCameraWorldScale.z));
-  const defaultCameraHeight=5.2*0.448;
-  const defaultCameraBack=10*0.448;
+  const cameraPreset=cameraLocalOffsets(player,1);
+  setPlayerInteriorVisible(cameraPreset.mode.id==='cockpit');
+  const defaultCameraHeight=cameraPreset.position.y*scaleY;
+  const defaultCameraBack=-cameraPreset.position.z*scaleZ;
   const behindX=-Math.sin(player.rotation.y),behindZ=-Math.cos(player.rotation.y);
   let overheadY=null;
   for(const sample of [0,0.5,1]) {
@@ -4051,17 +5051,25 @@ function updateOpenCity(dt,stats) {
     ? 1-THREE.MathUtils.clamp((ceilingClearance-2.2)/2.3,0,1):0;
   const targetCameraHeight=overheadY===null?defaultCameraHeight:
     Math.min(defaultCameraHeight,Math.max(1.15,ceilingClearance-0.78));
-  if(cityCameraHeight<=0)cityCameraHeight=defaultCameraHeight;
+  if(cityCameraHeight<=0)cityCameraHeight=targetCameraHeight;
   cityCameraHeight=THREE.MathUtils.damp(cityCameraHeight,targetCameraHeight,overheadY===null?3.2:11,dt);
   const cameraBack=defaultCameraBack*(1-0.24*tunnelFactor);
-  camera.fov=THREE.MathUtils.damp(camera.fov,68+fast*7+(nitroActive?2:0)-5*tunnelFactor,2.5,dt);
+  camera.fov=THREE.MathUtils.damp(camera.fov,cameraPreset.mode.fov+fast*7+(nitroActive?2:0)-5*tunnelFactor,2.5,dt);
   camera.updateProjectionMatrix();
-  // Keep the city camera upright and behind the car regardless of a saved
-  // highway/overhead camera preset.
-  const cityCameraPosition = player.localToWorld(new THREE.Vector3(0, cityCameraHeight/scaleY, -cameraBack/scaleZ));
-  const cityCameraTarget = player.localToWorld(new THREE.Vector3(0, 1.1/scaleY, 16/scaleZ));
+  // The C key camera presets also work in the city; the roof clamp keeps the
+  // chase views out of tunnels while hood and cockpit views stay low.
+  const cityCameraPosition = player.localToWorld(new THREE.Vector3(cameraPreset.position.x, cityCameraHeight/scaleY, -cameraBack/scaleZ));
+  const cityCameraTarget = player.localToWorld(new THREE.Vector3(cameraPreset.target.x, cameraPreset.target.y, cameraPreset.target.z));
   camera.position.lerp(cityCameraPosition, 1 - Math.exp(-7 * dt));
-  camera.up.set(0, 1, 0);
+  if(cityCollisionCount) {
+    // Pull the boom in if the view would sit inside a building wall.
+    for(let attempt=0;attempt<6;attempt++) {
+      const cameraY=camera.position.y;
+      if(!cityWallCellBlocksPoint(camera.position.x,camera.position.z,0.4,cameraY-0.3,cameraY+0.3)) break;
+      camera.position.lerp(cityCameraTarget,0.25);
+    }
+  }
+  if(cameraPreset.mode.id==='overhead')camera.up.set(0,0,-1);else camera.up.set(0,1,0);
   camera.lookAt(cityCameraTarget);
   cameraShake=THREE.MathUtils.damp(cameraShake,0,7,dt);
   if(cameraShake>0.01){camera.position.x+=Math.sin(performance.now()*0.03)*cameraShake*0.12;}
@@ -4168,6 +5176,7 @@ camera.updateProjectionMatrix();
 }
 function animate() {
 requestAnimationFrame(animate);
+window.__cityFrames=(window.__cityFrames||0)+1;
 const now=performance.now();
 adaptRenderQuality(now);
 update(Math.min(clock.getDelta(), 0.04));
@@ -4190,14 +5199,28 @@ if (event.target instanceof HTMLSelectElement) return;
 if(cityRespawnPending){if(key==='enter')respawnCityPlayer();return;}
 if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(key)) event.preventDefault();
 if (key === 'escape' && running) { togglePause(); return; }
+if (key === 'p' && running && !event.repeat) { toggleCityMinimapSize(); return; }
 if (key === 'arrowleft' || key === 'a') setControl('left', true);
 if (key === 'arrowright' || key === 'd') setControl('right', true);
 if (key === 'arrowup' || key === 'w') setControl('accelerate', true);
 if (key === 'arrowdown' || key === 's') setControl('brake', true);
+if (key === 'arrowup') setControl('pitchUp', true);
+if (key === 'arrowdown') setControl('pitchDown', true);
 if (key === ' ') setControl('drift', true);
 if (key === 'shift') setControl('nitro', true);
-if (key === 'f' && running && cityWorldReady) { if(cityOnFoot){if(cityParkedCar&&cityAvatar&&cityAvatar.position.distanceTo(cityParkedCar.position)<7)enterCityVehicle(cityParkedCar);else if(cityCrimeHud)cityCrimeHud.textContent='WALK BACK TO YOUR PARKED CAR';}else exitCityVehicle(); }
-if (key === 'e' && running && cityWorldReady) { if(cityOnFoot){if(!tryEnterNearbyCityCar()&&cityCrimeHud)cityCrimeHud.textContent='GET CLOSER TO A TRAFFIC CAR';}else if(!attemptCityRobbery()) startDragRace(); }
+if (key === 'f' && running && cityWorldReady && !event.repeat) {
+  if (cityOnFoot) {
+    if (!tryBoardCitySpecialVehicle()) {
+      if (cityParkedCar && cityAvatar && cityAvatar.position.distanceTo(cityParkedCar.position) < 7) enterCityVehicle(cityParkedCar);
+      else showCityHint('WALK BACK TO YOUR VEHICLE');
+    }
+  } else exitCityVehicle();
+}
+if (key === 'e' && running && cityWorldReady && !event.repeat) {
+  if (cityOnFoot) {
+    if (!tryEnterNearbyCityCar() && !toggleNearbyDoor() && !startCityRobbery()) showCityHint('PRESS E AT A DOOR, INSIDE A SHOP, OR BESIDE A CAR');
+  } else startDragRace();
+}
 }, { passive: false });
 window.addEventListener('keyup', (event) => {
 const key = event.key.toLowerCase();
@@ -4205,6 +5228,8 @@ if (key === 'arrowleft' || key === 'a') setControl('left', false);
 if (key === 'arrowright' || key === 'd') setControl('right', false);
 if (key === 'arrowup' || key === 'w') setControl('accelerate', false);
 if (key === 'arrowdown' || key === 's') setControl('brake', false);
+if (key === 'arrowup') setControl('pitchUp', false);
+if (key === 'arrowdown') setControl('pitchDown', false);
 if (key === ' ') setControl('drift', false);
 if (key === 'shift') setControl('nitro', false);
 });
@@ -4238,15 +5263,28 @@ function createCityAvatar() {
   const legs=new THREE.Mesh(new THREE.BoxGeometry(0.48,0.72,0.28),pants);
   legs.position.y=0.48;avatar.add(legs);
   avatar.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}});
+  // A pedestrian needs a small footprint so doorways stay walkable.
+  avatar.userData.collisionHalfWidth=0.34;
+  avatar.userData.collisionHalfLength=0.34;
+  avatar.userData.collisionHalfHeight=0.95;
+  // The city map is miniature (a car is ~1.5 units long), so the pedestrian
+  // has to be scaled down or it looks car-sized next to traffic.
+  avatar.scale.setScalar(0.33);
   scene.add(avatar);return avatar;
 }
 function exitCityVehicle() {
   if(cityOnFoot||!player)return;
+  if(cityPilotedKind==='boat'){exitCityBoat();return;}
+  if(cityPilotedKind==='plane'){exitCityPlane();return;}
   cityOnFoot=true;cityFootHeading=cityHeading;citySpeedMps=0;cityDriftSlip=0;actualSpeed=0;
   cityParkedCar=createCar(cars.find(c=>c.id===selectedCar)?.color||0x2877b9,true,cars.find(c=>c.id===selectedCar)?.modelStyle||0);
   cityParkedCar.position.copy(player.position);cityParkedCar.rotation.copy(player.rotation);scene.add(cityParkedCar);
   player.visible=false;
-  cityAvatar=createCityAvatar();cityAvatar.position.copy(player.position);cityAvatar.rotation.y=cityFootHeading;
+  cityAvatar=createCityAvatar();
+  const exitSideX=Math.cos(cityHeading),exitSideZ=-Math.sin(cityHeading);
+  const exitX=player.position.x-exitSideX*1.0,exitZ=player.position.z-exitSideZ*1.0;
+  cityAvatar.position.set(exitX,citySafeGroundY(exitX,exitZ),exitZ);
+  cityAvatar.rotation.y=cityFootHeading;
   if(cityCrimeHud){cityCrimeHud.style.display='block';cityCrimeHud.textContent='ON FOOT · WASD TO WALK · E TO ENTER';}
 }
 function enterCityVehicle(target) {
@@ -4257,7 +5295,9 @@ function enterCityVehicle(target) {
   player=target;player.visible=true;
   player.position.y=citySafeGroundY(player.position.x,player.position.z);
   cityHeading=player.rotation.y;citySpeedMps=0;cityDriftSlip=0;cityOnFoot=false;
-  player.userData.body=player.userData.body||null;
+  if(!player.userData.body) player.userData.body={position:{y:0},rotation:{x:0,y:0,z:0}};
+  player.userData.wheels=player.userData.wheels||[];
+  if(typeof player.userData.bodyBaseY!=='number') player.userData.bodyBaseY=0;
   return true;
 }
 function tryEnterNearbyCityCar() {
@@ -4279,18 +5319,20 @@ function updateCityOnFoot(dt) {
     showWaterDeathScreen();
     return;
   }
-  if(oldFootGroundY===null) {
-    cityAvatar.position.copy(citySpawnPosition);
-    cityAvatar.position.y-=0.12;
-    cityFootHeading=citySpawnHeading;
-    oldFootGroundY=cityGroundHeightAt(cityAvatar.position.x,cityAvatar.position.z);
+  let cityFootUnstuck=false;
+  if(cityCollisionCount) {
+    const footEscape=cityWallPushOut(cityAvatar,cityAvatar.position.x,cityAvatar.position.z,cityFootHeading,oldFootGroundY??cityAvatar.position.y);
+    if(footEscape){cityAvatar.position.x+=footEscape.x;cityAvatar.position.z+=footEscape.z;cityFootUnstuck=true;}
   }
   const oldAvatarPosition=cityAvatar.position.clone();
   const turn=(keys.left?1:0)-(keys.right?1:0);
   cityFootHeading+=turn*2.2*dt;
   const forward=(keys.accelerate?1:0)-(keys.brake?1:0);
   const direction=new THREE.Vector3(Math.sin(cityFootHeading),0,Math.cos(cityFootHeading));
-  cityAvatar.position.addScaledVector(direction,forward*7*dt);
+  const footStepX=direction.x*forward*7*dt;
+  const footStepZ=direction.z*forward*7*dt;
+  cityAvatar.position.x+=footStepX;
+  cityAvatar.position.z+=footStepZ;
   const groundPath=oldFootGroundY===null
     ? {supported:false,water:false,groundY:null}
     : cityGroundPathStatus(oldAvatarPosition.x,oldAvatarPosition.z,cityAvatar.position.x,cityAvatar.position.z,oldFootGroundY);
@@ -4300,14 +5342,30 @@ function updateCityOnFoot(dt) {
     cityAvatar.position.x=oldAvatarPosition.x;
     cityAvatar.position.z=oldAvatarPosition.z;
     footGroundY=oldFootGroundY;
+    cityFootStuckTimer+=dt;
+    if(cityFootStuckTimer>0.5) {
+      const rescue=cityRescueToGround(oldAvatarPosition.x,oldAvatarPosition.z,oldAvatarPosition.y);
+      if(rescue) {
+        cityAvatar.position.x=rescue.x;
+        cityAvatar.position.z=rescue.z;
+        footGroundY=rescue.y;
+      }
+      cityFootStuckTimer=0;
+    }
+  } else {
+    cityFootStuckTimer=0;
   }
-  if(cityCollisionCount&&cityBuildingBlocksPath(oldAvatarPosition,cityAvatar.position,footGroundY??oldAvatarPosition.y)) {
+  if(cityCollisionCount&&!cityFootUnstuck&&cityBuildingBlocksPath(oldAvatarPosition,cityAvatar.position,footGroundY??oldAvatarPosition.y,cityAvatar)) {
     cityAvatar.position.x=oldAvatarPosition.x;
     cityAvatar.position.z=oldAvatarPosition.z;
     footGroundY=oldFootGroundY;
+    // Walk along the wall instead of sticking to it.
+    const footSlide=cityWallSlideMove(oldAvatarPosition,footStepX,footStepZ,footGroundY??oldAvatarPosition.y,cityAvatar);
+    cityAvatar.position.x=footSlide.x;
+    cityAvatar.position.z=footSlide.z;
   }
   cityFootFallSpeed=0;
-  cityAvatar.position.y=footGroundY===null?citySpawnPosition.y-0.12:footGroundY;
+  cityAvatar.position.y=footGroundY===null?cityAvatar.position.y:footGroundY;
   cityAvatar.rotation.y=cityFootHeading;
   player.position.copy(cityAvatar.position);
   for(const bot of cityTraffic) {
@@ -4319,12 +5377,1091 @@ function updateCityOnFoot(dt) {
     const speed=cityAiSpeed(cop,Math.min(43,29+cityWantedLevel*2)*VEHICLE_SPEED_SCALE,dt,false);
     advanceCityRoadVehicle(cop,speed,dt,angle);
   }
-  camera.position.set(cityAvatar.position.x-Math.sin(cityFootHeading)*5,cityAvatar.position.y+3.4,cityAvatar.position.z-Math.cos(cityFootHeading)*5);
-  camera.lookAt(cityAvatar.position.x,cityAvatar.position.y+1.2,cityAvatar.position.z);
+  updateBuildingDoors(dt);
+  updateCityFootCamera(dt);
+  updateCityRobbery(dt);
+  updateCityVehicleHint(dt);
   updateCityMinimap(dt);
-  if(cityCrimeHud){cityCrimeHud.style.display='block';cityCrimeHud.textContent='ON FOOT · E: STEAL CAR · F: ENTER/EXIT';}
+  if(cityCrimeHud){cityCrimeHud.style.display='block';cityCrimeHud.textContent='ON FOOT · '+cityInteractionPrompt();}
   actualSpeed=0;
 }
+// ---------------------------------------------------------------------------
+// Watercraft, aircraft, enterable buildings, robbery and shared city helpers
+// ---------------------------------------------------------------------------
+function ensureTakedownHud() {
+  if (takedownHud) return takedownHud;
+  takedownHud=document.createElement('div');
+  takedownHud.id='takedown-charge-hud';
+  Object.assign(takedownHud.style,{position:'fixed',left:'50%',bottom:'92px',transform:'translateX(-50%)',zIndex:'30',width:'min(260px,70vw)',padding:'9px 12px',borderRadius:'8px',background:'rgba(5,13,22,.82)',color:'#fff',font:'700 12px Arial,sans-serif',letterSpacing:'1px',textAlign:'center',pointerEvents:'none',boxSizing:'border-box'});
+  document.body.appendChild(takedownHud);
+  return takedownHud;
+}
+
+function showCityHint(text,duration=2600) {
+  if (!cityVehicleHintHud) {
+    cityVehicleHintHud=document.createElement('div');
+    cityVehicleHintHud.id='city-vehicle-hint';
+    Object.assign(cityVehicleHintHud.style,{position:'fixed',left:'50%',bottom:'132px',transform:'translateX(-50%)',zIndex:'44',padding:'9px 14px',borderRadius:'9px',background:'rgba(6,16,26,.9)',border:'1px solid rgba(120,220,255,.35)',color:'#d9f3ff',font:'700 12px Arial,sans-serif',letterSpacing:'.8px',textAlign:'center',pointerEvents:'none',maxWidth:'86vw'});
+    document.body.appendChild(cityVehicleHintHud);
+  }
+  cityVehicleHintHud.textContent=text;
+  cityVehicleHintHud.style.display='block';
+  cityHintTimer=duration/1000;
+}
+function updateCityVehicleHint(dt) {
+  if (cityHintTimer<=0) return;
+  cityHintTimer-=dt;
+  if (cityHintTimer<=0&&cityVehicleHintHud) cityVehicleHintHud.style.display='none';
+}
+
+// --- boat model -------------------------------------------------------------
+function createBoatHullGeometry(length=12,halfWidth=2.05,depth=1.75,sections=22) {
+  const profile=[[1,-0.02],[0.99,-0.3],[0.84,-0.68],[0.48,-0.92],[0.02,-1]];
+  const positions=[];const indices=[];const ringSize=profile.length*2-1;
+  const widthAt=(t)=>halfWidth*Math.pow(Math.max(0.001,Math.sin(Math.PI*(0.24+0.76*t))),0.55);
+  const depthAt=(t)=>depth*(0.86+0.14*Math.sin(Math.PI*Math.min(1,t*1.2)));
+  for (let i=0;i<=sections;i++) {
+    const t=i/sections;const z=-length*0.5+length*t;
+    const w=Math.max(0.05,widthAt(t));const d=depthAt(t);
+    for (let p=0;p<profile.length;p++) positions.push(profile[p][0]*w,profile[p][1]*d,z);
+    for (let p=profile.length-2;p>=0;p--) positions.push(-profile[p][0]*w,profile[p][1]*d,z);
+  }
+  for (let i=0;i<sections;i++) for (let p=0;p<ringSize-1;p++) {
+    const a=i*ringSize+p,b=a+1,c=(i+1)*ringSize+p,d=c+1;
+    indices.push(a,c,b,b,c,d);
+  }
+  const transom=positions.length/3;
+  positions.push(0,-depth*0.45,-length*0.5);
+  for (let p=0;p<ringSize-1;p++) indices.push(p+1,p,transom);
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+function createBoatDeckGeometry(length=12,halfWidth=2.05,sections=22) {
+  const positions=[];const indices=[];
+  for (let i=0;i<=sections;i++) {
+    const t=i/sections;const z=-length*0.5+length*t;
+    const w=Math.max(0.05,halfWidth*Math.pow(Math.max(0.001,Math.sin(Math.PI*(0.24+0.76*t))),0.55))*0.97;
+    positions.push(w,0.01,z,-w,0.01,z);
+  }
+  for (let i=0;i<sections;i++) { const a=i*2,b=a+1,c=a+2,d=a+3; indices.push(a,c,b,b,c,d); }
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+function createSpeedBoat(options={}) {
+  const group=new THREE.Group();
+  group.name=options.name||'speed_boat';
+  const hullColor=options.police?0x1b3f74:(options.color??0xe9eef2);
+  const accentColor=options.police?0xcfe0f2:0xd23b33;
+  const halfWidth=2.05,length=12,depth=1.75;
+  const hullMat=material(hullColor,0.32,0.35,{side:THREE.DoubleSide});
+  const deckMat=material(options.police?0x2a4d80:0xc9b18a,0.62,0.1,{side:THREE.DoubleSide});
+  const trimMat=material(0x9fb2bd,0.26,0.85);
+  const darkMat=material(0x1b232a,0.7,0.2);
+  const seatMat=material(0xf0efe6,0.78);
+  const glassMat=material(0x8fb9cb,0.12,0.35,{transparent:true,opacity:0.55,roughness:0.08});
+  const hull=new THREE.Mesh(createBoatHullGeometry(length,halfWidth,depth),hullMat);
+  hull.castShadow=true;group.add(hull);
+  const deck=new THREE.Mesh(createBoatDeckGeometry(length,halfWidth),deckMat);
+  group.add(deck);
+  for (const side of [-1,1]) {
+    const rail=new THREE.Mesh(new THREE.BoxGeometry(0.16,0.14,length*0.7),trimMat);
+    rail.position.set(side*halfWidth*0.84,0.08,-length*0.04);
+    const stripe=new THREE.Mesh(new THREE.BoxGeometry(0.05,0.3,length*0.5),material(accentColor,0.35,0.3));
+    stripe.position.set(side*halfWidth*0.9,-0.38,0.4);
+    group.add(rail,stripe);
+  }
+  const windshield=new THREE.Mesh(new THREE.BoxGeometry(halfWidth*1.45,0.82,0.07),glassMat);
+  windshield.position.set(0,0.75,2.4);windshield.rotation.x=-0.32;group.add(windshield);
+  const consoleMesh=new THREE.Mesh(new THREE.BoxGeometry(halfWidth*1.22,0.48,0.72),darkMat);
+  consoleMesh.position.set(0,0.34,2.0);group.add(consoleMesh);
+  const steeringWheel=new THREE.Mesh(new THREE.TorusGeometry(0.19,0.045,8,16),trimMat);
+  steeringWheel.position.set(0.32,0.62,1.86);steeringWheel.rotation.x=0.55;group.add(steeringWheel);
+  for (const x of [-0.78,0.78]) {
+    const seatBase=new THREE.Mesh(new THREE.BoxGeometry(0.72,0.2,0.76),seatMat);
+    seatBase.position.set(x,0.3,1.0);
+    const seatBack=new THREE.Mesh(new THREE.BoxGeometry(0.72,0.6,0.16),seatMat);
+    seatBack.position.set(x,0.58,0.62);
+    group.add(seatBase,seatBack);
+  }
+  const sunpad=new THREE.Mesh(new THREE.BoxGeometry(halfWidth*1.05,0.14,2.3),seatMat);
+  sunpad.position.set(0,0.11,3.7);group.add(sunpad);
+  const bowRail=new THREE.Group();
+  for (const side of [-1,1]) {
+    const post=new THREE.Mesh(new THREE.CylinderGeometry(0.035,0.035,0.5,6),trimMat);
+    post.position.set(side*halfWidth*0.5,0.3,3.3);
+    bowRail.add(post);
+  }
+  group.add(bowRail);
+  const motor=new THREE.Group();
+  motor.position.set(0,0.1,-length*0.5-0.12);
+  const cowling=new THREE.Mesh(new THREE.BoxGeometry(0.78,0.9,0.8),material(options.police?0x14203a:0x2c3237,0.42,0.35));
+  cowling.position.y=0.3;
+  const shaft=new THREE.Mesh(new THREE.CylinderGeometry(0.09,0.11,1.15,10),trimMat);
+  shaft.position.y=-0.55;
+  const skeg=new THREE.Mesh(new THREE.BoxGeometry(0.12,0.4,0.68),darkMat);
+  skeg.position.y=-1.02;
+  const propeller=new THREE.Group();
+  propeller.position.set(0,-1.0,-0.3);
+  for (let b=0;b<3;b++) {
+    const holder=new THREE.Group();
+    holder.rotation.z=b*Math.PI*2/3;
+    const blade=new THREE.Mesh(new THREE.BoxGeometry(0.3,0.07,0.05),trimMat);
+    blade.position.x=0.2;
+    holder.add(blade);propeller.add(holder);
+  }
+  motor.add(cowling,shaft,skeg,propeller);
+  group.add(motor);
+  group.userData.propeller=propeller;
+  const portLight=new THREE.Mesh(new THREE.SphereGeometry(0.07,8,6),new THREE.MeshBasicMaterial({color:0xff2d3f,toneMapped:false}));
+  portLight.position.set(-halfWidth*0.78,0.16,2.9);
+  const starLight=new THREE.Mesh(new THREE.SphereGeometry(0.07,8,6),new THREE.MeshBasicMaterial({color:0x2dff86,toneMapped:false}));
+  starLight.position.set(halfWidth*0.78,0.16,2.9);
+  group.add(portLight,starLight);
+  if (options.police) {
+    const bar=new THREE.Mesh(new THREE.BoxGeometry(0.9,0.14,0.3),darkMat);
+    bar.position.set(0,1.2,1.3);
+    const red=new THREE.Mesh(new THREE.BoxGeometry(0.34,0.14,0.26),new THREE.MeshBasicMaterial({color:0xff2038,toneMapped:false}));
+    const blue=new THREE.Mesh(new THREE.BoxGeometry(0.34,0.14,0.26),new THREE.MeshBasicMaterial({color:0x258bff,toneMapped:false}));
+    red.position.set(-0.22,1.22,1.3);blue.position.set(0.22,1.22,1.3);
+    group.add(bar,red,blue);group.userData.policeLightParts=[red,blue];
+  }
+  group.scale.setScalar(VEHICLE_SIZE_SCALE);
+  group.userData.collisionHalfWidth=halfWidth*0.92*VEHICLE_SIZE_SCALE;
+  group.userData.collisionHalfLength=length*0.5*VEHICLE_SIZE_SCALE;
+  group.userData.collisionHalfHeight=0.95*VEHICLE_SIZE_SCALE;
+  group.userData.massKg=1400;
+  group.userData.kind='boat';
+  return group;
+}
+
+// --- aircraft model ---------------------------------------------------------
+function createAircraftModel(options={}) {
+  const group=new THREE.Group();
+  group.name='prop_aircraft';
+  group.rotation.order='YXZ';
+  const paint=material(options.color??0xf2f4f6,0.3,0.45);
+  const accent=material(options.accent??0xd8412f,0.35,0.35);
+  const glass=material(0x9fc4d6,0.1,0.35,{transparent:true,opacity:0.55,roughness:0.06});
+  const metal=material(0xa8b4bb,0.26,0.8);
+  const dark=material(0x1d2429,0.72,0.3);
+  const profile=[[0.06,-6.4],[0.44,-5.6],[0.58,-4.2],[0.78,-2.4],[0.94,-0.6],[0.96,1.1],[0.86,2.4],[0.62,3.3],[0.3,3.9]]
+    .map(([r,y])=>new THREE.Vector2(r,y));
+  const fuselageGeometry=new THREE.LatheGeometry(profile,22);
+  fuselageGeometry.rotateX(Math.PI/2);
+  const fuselage=new THREE.Mesh(fuselageGeometry,paint);
+  fuselage.castShadow=true;group.add(fuselage);
+  const wingGeometry=(span,rootChord,tipChord,thickness,sweep)=>{
+    const shape=new THREE.Shape();
+    shape.moveTo(0,-rootChord/2);
+    shape.lineTo(span,-tipChord/2-sweep);
+    shape.lineTo(span,tipChord/2-sweep);
+    shape.lineTo(0,rootChord/2);
+    shape.closePath();
+    const geometry=new THREE.ExtrudeGeometry(shape,{depth:thickness,bevelEnabled:false,steps:1});
+    geometry.translate(0,0,-thickness/2);
+    geometry.rotateX(-Math.PI/2);
+    return geometry;
+  };
+  const mainWing=wingGeometry(7.1,3.0,1.6,0.26,0.55);
+  const rightWing=new THREE.Mesh(mainWing,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
+  rightWing.position.set(0.7,-0.14,0.4);rightWing.rotation.z=0.06;
+  const leftWing=new THREE.Mesh(mainWing,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
+  leftWing.scale.x=-1;leftWing.position.set(-0.7,-0.14,0.4);leftWing.rotation.z=-0.06;
+  group.add(rightWing,leftWing);
+  const finShape=new THREE.Shape();
+  finShape.moveTo(0,0);finShape.lineTo(1.4,2.4);finShape.lineTo(2.5,2.4);finShape.lineTo(2.9,0);finShape.closePath();
+  const finGeometry=new THREE.ExtrudeGeometry(finShape,{depth:0.2,bevelEnabled:false});
+  finGeometry.translate(0,0,-0.1);
+  finGeometry.rotateY(Math.PI/2);
+  const fin=new THREE.Mesh(finGeometry,paint);
+  fin.position.set(0,0.5,-3.9);group.add(fin);
+  const tailWingGeometry=wingGeometry(2.5,1.9,1.0,0.16,0.32);
+  const tailRight=new THREE.Mesh(tailWingGeometry,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
+  tailRight.position.set(0.2,0.2,-5.1);
+  const tailLeft=new THREE.Mesh(tailWingGeometry,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
+  tailLeft.scale.x=-1;tailLeft.position.set(-0.2,0.2,-5.1);
+  group.add(tailRight,tailLeft);
+  const canopy=new THREE.Mesh(new THREE.SphereGeometry(1,20,14),glass);
+  canopy.scale.set(0.8,0.52,1.9);canopy.position.set(0,0.52,0.15);group.add(canopy);
+  const cowl=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.54,1.0,18),paint);
+  cowl.rotation.x=Math.PI/2;cowl.position.set(0,0,3.35);group.add(cowl);
+  const spinner=new THREE.Mesh(new THREE.ConeGeometry(0.3,0.62,16),accent);
+  spinner.rotation.x=Math.PI/2;spinner.position.set(0,0,4.02);group.add(spinner);
+  const propeller=new THREE.Group();
+  propeller.position.set(0,0,4.05);
+  for (let b=0;b<3;b++) {
+    const holder=new THREE.Group();
+    holder.rotation.z=b*Math.PI*2/3;
+    const blade=new THREE.Mesh(new THREE.BoxGeometry(0.13,2.4,0.05),dark);
+    blade.position.y=1.2;
+    holder.add(blade);propeller.add(holder);
+  }
+  group.add(propeller);group.userData.propeller=propeller;
+  for (const [x,z,strutY] of [[-1.5,-0.4,-0.62],[1.5,-0.4,-0.62],[0,2.9,-0.58]]) {
+    const strut=new THREE.Mesh(new THREE.CylinderGeometry(0.055,0.055,0.95,8),metal);
+    strut.position.set(x,strutY,z);
+    const wheelMesh=new THREE.Mesh(new THREE.TorusGeometry(0.25,0.1,8,14),dark);
+    wheelMesh.rotation.y=Math.PI/2;wheelMesh.position.set(x,strutY-0.5,z);
+    group.add(strut,wheelMesh);
+  }
+  for (const side of [-1,1]) {
+    const stripe=new THREE.Mesh(new THREE.BoxGeometry(0.05,0.2,6.2),accent);
+    stripe.position.set(side*0.9,0.04,-0.9);
+    group.add(stripe);
+  }
+  const portNav=new THREE.Mesh(new THREE.SphereGeometry(0.08,8,6),new THREE.MeshBasicMaterial({color:0xff2d3f,toneMapped:false}));
+  portNav.position.set(-7.8,0.2,0.1);
+  const starNav=new THREE.Mesh(new THREE.SphereGeometry(0.08,8,6),new THREE.MeshBasicMaterial({color:0x2dff86,toneMapped:false}));
+  starNav.position.set(7.8,0.2,0.1);
+  group.add(portNav,starNav);
+  group.scale.setScalar(VEHICLE_SIZE_SCALE);
+  group.userData.collisionHalfWidth=7.9*VEHICLE_SIZE_SCALE;
+  group.userData.collisionHalfLength=5.2*VEHICLE_SIZE_SCALE;
+  group.userData.collisionHalfHeight=1.2*VEHICLE_SIZE_SCALE;
+  group.userData.massKg=1150;
+  group.userData.kind='plane';
+  return group;
+}
+
+// --- spawns -----------------------------------------------------------------
+function cityWaterSampleNear(x,z,minDistance=0,maxDistance=Infinity) {
+  const meshes=[...cityWaterSurfaceMeshes]
+    .map((mesh)=>{ const box=new THREE.Box3().setFromObject(mesh); const centre=box.getCenter(new THREE.Vector3()); return {mesh,box,centre,distance:Math.hypot(centre.x-x,centre.z-z)}; })
+    .filter((entry)=>entry.distance<=maxDistance)
+    .sort((a,b)=>a.distance-b.distance)
+    .slice(0,5);
+  let best=null;
+  for (const entry of meshes) {
+    for (let attempt=0;attempt<20;attempt++) {
+      const px=THREE.MathUtils.lerp(entry.box.min.x,entry.box.max.x,Math.random());
+      const pz=THREE.MathUtils.lerp(entry.box.min.z,entry.box.max.z,Math.random());
+      const distance=Math.hypot(px-x,pz-z);
+      if (distance>maxDistance||distance<minDistance) continue;
+      const waterY=cityWaterHeightAt(px,pz);
+      if (waterY===null) continue;
+      let openWater=true;
+      for (const [ox,oz] of [[6,0],[-6,0],[0,6],[0,-6]]) {
+        const h=cityWaterHeightAt(px+ox,pz+oz);
+        if (h===null||Math.abs(h-waterY)>0.6) { openWater=false;break; }
+      }
+      if (!openWater||cityPositionBlocked(px,pz,waterY)) continue;
+      if (!best||distance<best.distance) best={x:px,z:pz,y:waterY,distance};
+    }
+  }
+  return best;
+}
+// The airport is the map's longest clear straight paved run. It doubles as a
+// runway and keeps the plane from spawning across a sidewalk or a wall.
+function cityRunwaySpawn(preferredDistance=140) {
+  const roads=[...cityRoadCandidates]
+    .map((road)=>({road,distance:Math.hypot(road.x-citySpawnPosition.x,road.z-citySpawnPosition.z)}))
+    .filter((entry)=>entry.distance>60)
+    .sort((a,b)=>Math.abs(a.distance-preferredDistance)-Math.abs(b.distance-preferredDistance));
+  let best=null;
+  for (const {road,distance} of roads.slice(0,70)) {
+    const groundY=cityRoadHeightAt(road);
+    if (groundY===null) continue;
+    for (let step=0;step<8;step++) {
+      const heading=step*Math.PI/4;
+      const dirX=Math.sin(heading),dirZ=Math.cos(heading);
+      let clear=0;
+      for (let d=8;d<=220;d+=8) {
+        if (cityRoadHeightAt({x:road.x+dirX*d,z:road.z+dirZ*d,mesh:road.mesh})===null) break;
+        clear=d;
+      }
+      if (clear<100) continue;
+      if (cityBuildingBlocksPath({x:road.x,z:road.z},{x:road.x+dirX*clear,z:road.z+dirZ*clear},groundY)) continue;
+      const score=clear-distance*0.25;
+      if (!best||score>best.score) best={x:road.x,z:road.z,y:groundY,heading,clear,score};
+    }
+  }
+  if (best) return {x:best.x,y:best.y+0.16,z:best.z,heading:best.heading,length:best.clear};
+  return null;
+}
+// Boats belong at the map's dock/quay water. The city GLB has only two small
+// water quads, so moor the boat against the shore of the pond nearest a road,
+// with the bow pointing into open water.
+function cityDockSpawn() {
+  if (!cityWaterSurfaceMeshes.length || !cityRoadCandidates.length) return null;
+  const box = new THREE.Box3();
+  const centre = new THREE.Vector3();
+  let best = null;
+  for (const mesh of cityWaterSurfaceMeshes) {
+    box.setFromObject(mesh);
+    if (box.isEmpty()) continue;
+    box.getCenter(centre);
+    let road = null;
+    for (const candidate of cityRoadCandidates) {
+      const distance = Math.hypot(candidate.x - centre.x, candidate.z - centre.z);
+      if (!road || distance < road.distance) road = { candidate, distance };
+    }
+    if (!road || road.distance > 90) continue;
+    const dirX = (road.candidate.x - centre.x) / Math.max(0.001, road.distance);
+    const dirZ = (road.candidate.z - centre.z) / Math.max(0.001, road.distance);
+    const halfSpan = Math.max(box.max.x - box.min.x, box.max.z - box.min.z) / 2;
+    let water = null;
+    for (let inset = 0.8; inset <= halfSpan; inset += 0.4) {
+      const distance = Math.max(0.6, halfSpan - inset);
+      const x = centre.x + dirX * distance, z = centre.z + dirZ * distance;
+      const y = cityWaterHeightAt(x, z);
+      if (y === null) continue;
+      water = { x, z, y, distance: road.distance };
+      break;
+    }
+    if (!water) continue;
+    if (!best || water.distance < best.distance) best = { ...water, heading: Math.atan2(-dirX, -dirZ) };
+  }
+  return best;
+}
+function spawnCitySpecialVehicles() {
+  if (!cityWorldReady) return;
+  if (!cityBoatRig) {
+    const dock=cityDockSpawn();
+    const water=dock||cityWaterSampleNear(citySpawnPosition.x,citySpawnPosition.z,45,330)||cityWaterSampleNear(citySpawnPosition.x,citySpawnPosition.z,0,900);
+    if (water) {
+      cityBoatRig=createSpeedBoat();
+      cityBoatRig.position.set(water.x,water.y+0.06,water.z);
+      cityBoatHome={x:water.x,y:water.y+0.06,z:water.z,heading:water.heading??Math.atan2(citySpawnPosition.x-water.x,citySpawnPosition.z-water.z)};
+      cityBoatRig.rotation.y=cityBoatHome.heading;
+      scene.add(cityBoatRig);
+    }
+  }
+  if (!cityPlaneRig) {
+    const strip=cityRunwaySpawn(150);
+    if (strip) {
+      cityPlaneRig=createAircraftModel();
+      cityPlaneRig.position.set(strip.x,strip.y,strip.z);
+      cityPlaneHome={x:strip.x,y:strip.y,z:strip.z,heading:strip.heading};
+      cityPlaneRig.rotation.y=strip.heading;
+      planeAltitude=strip.y;
+      planeHeading=strip.heading;
+      scene.add(cityPlaneRig);
+    }
+  }
+}
+function resetCityExtraVehicles() {
+  cityPilotedKind='car';
+  boatSpeedMps=0;planeSpeedMps=0;planePitch=0;planeRoll=0;planeVerticalSpeed=0;planeGrounded=true;
+  cityRobbery=null;
+  if (cityRobberyHud) cityRobberyHud.style.display='none';
+  for (const building of cityEnterableBuildings) building.robbed=false;
+  for (const boat of cityPoliceBoats) scene.remove(boat.mesh);
+  cityPoliceBoats.length=0;
+  if (cityBoatRig&&cityBoatHome) { cityBoatRig.position.set(cityBoatHome.x,cityBoatHome.y,cityBoatHome.z); cityBoatRig.rotation.set(0,cityBoatHome.heading,0); }
+  if (cityPlaneRig&&cityPlaneHome) { cityPlaneRig.position.set(cityPlaneHome.x,cityPlaneHome.y,cityPlaneHome.z); cityPlaneRig.rotation.set(0,cityPlaneHome.heading,0); planeAltitude=cityPlaneHome.y; planeHeading=cityPlaneHome.heading; }
+}
+
+// --- enterable buildings ----------------------------------------------------
+const CITY_BUILDING_TYPES={
+  BANK:{label:'CITY BANK',loot:750,wanted:2,wall:0x8d8f90,trim:0xd9b871,sign:'#1d2b3a',text:'#f7e3a1'},
+  'JEWELRY SHOP':{label:'JEWELRY SHOP',loot:450,wanted:2,wall:0x6c7681,trim:0x8fd4e8,sign:'#162a36',text:'#9fe7f5'},
+  'CORNER STORE':{label:'CORNER STORE',loot:180,wanted:1,wall:0x9a7b62,trim:0xe4a33d,sign:'#5a2418',text:'#ffd9a0'},
+  'DONUT SHOP':{label:'DONUT SHOP',loot:260,wanted:1,wall:0xb08a6a,trim:0xff9ec4,sign:'#40202c',text:'#ffd7e6'}
+};
+function addCityColliderMesh(mesh,pad=0.06) {
+  mesh.updateWorldMatrix(true,true);
+  const box=new THREE.Box3().setFromObject(mesh);
+  if (box.isEmpty()) return;
+  addWallBox({minX:box.min.x-pad,maxX:box.max.x+pad,minY:box.min.y-pad,maxY:box.max.y+pad,minZ:box.min.z-pad,maxZ:box.max.z+pad});
+  cityCollisionCount=cityWallBoxes.length+cityWallCellGrid.size;
+}
+function addCityGroundMesh(mesh) {
+  mesh.updateWorldMatrix(true,true);
+  const box=new THREE.Box3().setFromObject(mesh);
+  const cell=CITY_GROUND_CELL;
+  for (let gx=Math.floor(box.min.x/cell);gx<=Math.floor(box.max.x/cell);gx++) for (let gz=Math.floor(box.min.z/cell);gz<=Math.floor(box.max.z/cell);gz++) {
+    const key=gx+','+gz;
+    let bucket=cityGroundGrid.get(key);
+    if (!bucket) cityGroundGrid.set(key,bucket=[]);
+    if (!bucket.includes(mesh)) bucket.push(mesh);
+  }
+}
+function makeSignTexture(text,background,foreground) {
+  const canvasEl=document.createElement('canvas');
+  canvasEl.width=512;canvasEl.height=128;
+  const ctx=canvasEl.getContext('2d');
+  ctx.fillStyle=background;ctx.fillRect(0,0,512,128);
+  ctx.fillStyle=foreground;ctx.font='bold 68px Arial';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(text,256,68);
+  const texture=new THREE.CanvasTexture(canvasEl);
+  texture.colorSpace=THREE.SRGBColorSpace;
+  return texture;
+}
+// Entrances cut into the city GLB's own buildings. The map mesh is untouched;
+// a doorway volume suppresses the wall colliders inside the opening so the
+// pedestrian can step through, and a fitted interior sits behind it.
+function collectMapRoadSamples() {
+  const samples = [];
+  cityRoot?.traverse((object) => {
+    const sample = object.userData?.cityRoadCandidate;
+    if (sample) samples.push(sample);
+  });
+  return samples;
+}
+function findMapBuildingSites(maxSites = 4) {
+  const roads = collectMapRoadSamples();
+  if (!roads.length) return [];
+  const buckets = new Map();
+  const bucketKey = (x, z) => Math.floor(x / 40) + ',' + Math.floor(z / 40);
+  for (const road of roads) {
+    const key = bucketKey(road.x, road.z);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(road);
+  }
+  const nearRoad = (x, z, range) => {
+    const cx = Math.floor(x / 40), cz = Math.floor(z / 40);
+    for (let ox = -1; ox <= 1; ox++) for (let oz = -1; oz <= 1; oz++) {
+      for (const road of buckets.get((cx + ox) + ',' + (cz + oz)) || []) {
+        if (Math.hypot(road.x - x, road.z - z) < range) return true;
+      }
+    }
+    return false;
+  };
+  const found = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const normal = new THREE.Vector3(), edgeA = new THREE.Vector3(), edgeB = new THREE.Vector3();
+  let scanned = 0;
+  let stopScanning = false;
+  for (const mesh of cityCollisionSources) {
+    const attribute = mesh.geometry?.attributes?.position;
+    if (!attribute) continue;
+    for (let i = 0; i + 2 < attribute.count; i += 3) {
+      if (++scanned > 45000 || found.length >= 24) { stopScanning = true; break; }
+      a.fromBufferAttribute(attribute, i).applyMatrix4(mesh.matrixWorld);
+      b.fromBufferAttribute(attribute, i + 1).applyMatrix4(mesh.matrixWorld);
+      c.fromBufferAttribute(attribute, i + 2).applyMatrix4(mesh.matrixWorld);
+      edgeA.subVectors(b, a); edgeB.subVectors(c, a);
+      normal.crossVectors(edgeA, edgeB).normalize();
+      if (Math.abs(normal.y) > 0.45) continue;
+      if (normal.lengthSq() < 0.01) continue;
+      const centreX = (a.x + b.x + c.x) / 3, centreZ = (a.z + b.z + c.z) / 3;
+      const centreY = (a.y + b.y + c.y) / 3;
+      const topY = Math.max(a.y, b.y, c.y), baseY = Math.min(a.y, b.y, c.y);
+      if (topY - baseY < 2.4) continue;
+      let outX = normal.x, outZ = normal.z;
+      let outsideX = centreX + outX * 1.7, outsideZ = centreZ + outZ * 1.7;
+      let groundY = cityGroundHeightAt(outsideX, outsideZ);
+      if (groundY === null || cityIsWaterAt(outsideX, outsideZ, groundY) || !nearRoad(outsideX, outsideZ, 16)) {
+        outX = -outX; outZ = -outZ;
+        outsideX = centreX + outX * 1.7; outsideZ = centreZ + outZ * 1.7;
+        groundY = cityGroundHeightAt(outsideX, outsideZ);
+        if (groundY === null || cityIsWaterAt(outsideX, outsideZ, groundY) || !nearRoad(outsideX, outsideZ, 16)) continue;
+      }
+      if (baseY > groundY + 1.1 || topY < groundY + 2.7 || centreY < groundY + 0.6) continue;
+      // The space behind the wall must not be roadway, otherwise the fitted
+      // interior would put walls in the middle of the street. Triangle winding
+      // often faces inward, so try the other side before rejecting the wall.
+      if (cityRoadHeightAt({ x: centreX - outX * 2.4, z: centreZ - outZ * 2.4, mesh: CITY_ROAD_SURFACE_MARKER }) !== null) {
+        outX = -outX; outZ = -outZ;
+        const flippedX = centreX + outX * 1.7, flippedZ = centreZ + outZ * 1.7;
+        const flippedGround = cityGroundHeightAt(flippedX, flippedZ);
+        if (flippedGround === null || cityIsWaterAt(flippedX, flippedZ, flippedGround) || !nearRoad(flippedX, flippedZ, 16)) continue;
+        if (cityRoadHeightAt({ x: centreX - outX * 2.4, z: centreZ - outZ * 2.4, mesh: CITY_ROAD_SURFACE_MARKER }) !== null) continue;
+        groundY = flippedGround;
+      }
+      const axial = Math.abs(outX) >= Math.abs(outZ);
+      const axisValues = axial ? [a.z, b.z, c.z] : [a.x, b.x, c.x];
+      const spanMin = Math.min(...axisValues), spanMax = Math.max(...axisValues);
+      const centreAxis = axial ? centreZ : centreX;
+      if (spanMax - spanMin < 3.0) continue;
+      if (centreAxis - spanMin < 1.2 || spanMax - centreAxis < 1.2) continue;
+      if (found.some((site) => Math.hypot(site.x - outsideX, site.z - outsideZ) < 28)) continue;
+      const distance = Math.hypot(outsideX - citySpawnPosition.x, outsideZ - citySpawnPosition.z);
+      if (distance < 25 || distance > 620) continue;
+      const nx = axial ? (Math.sign(outX) || 1) : 0;
+      const nz = axial ? 0 : (Math.sign(outZ) || 1);
+      found.push({ x: centreX, z: centreZ, y: groundY, distance, axial, normalX: nx, normalZ: nz, rotationY: Math.atan2(nx, nz) });
+    }
+    if (stopScanning) break;
+  }
+  found.sort((left, right) => Math.abs(left.distance - 150) - Math.abs(right.distance - 150));
+  const chosen = [];
+  for (const site of found) {
+    if (chosen.length >= maxSites) break;
+    if (chosen.some((other) => Math.hypot(other.x - site.x, other.z - site.z) < 30)) continue;
+    chosen.push(site);
+  }
+  return chosen;
+}
+function buildMapDoorwayBuilding(type, site) {
+  const spec = CITY_BUILDING_TYPES[type];
+  const group = new THREE.Group();
+  group.name = 'map_shop_' + type.replace(/\s+/g, '_');
+  group.position.set(site.x, site.y, site.z);
+  group.rotation.y = site.rotationY;
+  const openingWidth = 1.9, openingHeight = 2.35;
+  const frameMat = material(spec.trim, 0.36, 0.42);
+  const wallMat = material(spec.wall, 0.8, 0.08);
+  const floorMat = material(0xcfc8bb, 0.74);
+  const ceilingMat = material(0x353b41, 0.88);
+  const darkMat = material(0x2a3239, 0.7, 0.2);
+  const glassMat = material(0x9fd3e8, 0.12, 0.3, { transparent: true, opacity: 0.42, roughness: 0.08 });
+  const opening = new THREE.Mesh(
+    new THREE.PlaneGeometry(openingWidth - 0.18, openingHeight - 0.14),
+    new THREE.MeshBasicMaterial({ color: 0x070b0f })
+  );
+  opening.position.set(0, (openingHeight - 0.14) / 2, 0.05);
+  opening.renderOrder = 2;
+  group.add(opening);
+  for (const side of [-1, 1]) {
+    const jamb = new THREE.Mesh(new THREE.BoxGeometry(0.16, openingHeight, 0.24), frameMat);
+    jamb.position.set(side * (openingWidth / 2 - 0.01), openingHeight / 2, 0.13);
+    group.add(jamb);
+  }
+  const lintel = new THREE.Mesh(new THREE.BoxGeometry(openingWidth + 0.3, 0.18, 0.26), frameMat);
+  lintel.position.set(0, openingHeight, 0.13);
+  const threshold = new THREE.Mesh(new THREE.BoxGeometry(openingWidth + 0.2, 0.08, 0.5), frameMat);
+  threshold.position.set(0, 0.04, 0.16);
+  const awning = new THREE.Mesh(new THREE.BoxGeometry(openingWidth + 0.7, 0.12, 0.95), material(spec.trim, 0.6, 0.15));
+  awning.position.set(0, openingHeight + 0.45, 0.55);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.8, 0.7),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture(spec.label, spec.sign, spec.text), toneMapped: false })
+  );
+  sign.position.set(0, openingHeight + 1.0, 0.12);
+  const doorHinge = new THREE.Group();
+  doorHinge.position.set(-openingWidth / 2 + 0.06, 0, 0.2);
+  const doorPanel = new THREE.Mesh(new THREE.BoxGeometry(openingWidth - 0.2, openingHeight - 0.24, 0.07), material(spec.sign, 0.45, 0.35));
+  doorPanel.position.set((openingWidth - 0.2) / 2, (openingHeight - 0.24) / 2 + 0.02, 0);
+  const doorGlass = new THREE.Mesh(new THREE.BoxGeometry(openingWidth - 0.5, openingHeight - 1.0, 0.03), glassMat);
+  doorGlass.position.set((openingWidth - 0.2) / 2, openingHeight * 0.56, 0.05);
+  const doorKnob = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), frameMat);
+  doorKnob.position.set(openingWidth - 0.3, openingHeight * 0.5, 0.07);
+  doorHinge.add(doorPanel, doorGlass, doorKnob);
+  group.add(lintel, threshold, awning, sign, doorHinge);
+  const floorMesh = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.2, 3.6), floorMat);
+  floorMesh.position.set(0, -0.1, -1.8);
+  const leftWall = new THREE.Mesh(new THREE.BoxGeometry(0.2, 3.0, 3.6), wallMat);
+  leftWall.position.set(-2.3, 1.5, -1.8);
+  const rightWall = new THREE.Mesh(new THREE.BoxGeometry(0.2, 3.0, 3.6), wallMat);
+  rightWall.position.set(2.3, 1.5, -1.8);
+  const backWall = new THREE.Mesh(new THREE.BoxGeometry(4.8, 3.0, 0.22), wallMat);
+  backWall.position.set(0, 1.5, -3.6);
+  const ceiling = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.16, 3.8), ceilingMat);
+  ceiling.position.set(0, 3.04, -1.8);
+  group.add(floorMesh, leftWall, rightWall, backWall, ceiling);
+  if (type === 'BANK') {
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.85, 0.4), darkMat);
+    counter.position.set(-0.5, 0.43, -1.3);
+    const counterTop = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.08, 0.48), frameMat);
+    counterTop.position.set(-0.5, 0.87, -1.3);
+    const vault = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.62, 0.24, 20), frameMat);
+    vault.rotation.x = Math.PI / 2; vault.position.set(1.5, 1.2, -3.45);
+    const vaultHandle = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.035, 8, 16), darkMat);
+    vaultHandle.position.set(1.5, 1.2, -3.3);
+    const rug = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 1.5), material(0x5c2f33, 0.9));
+    rug.rotation.x = -Math.PI / 2; rug.position.set(0, 0.02, -1.5);
+    group.add(counter, counterTop, vault, vaultHandle, rug);
+  } else if (type === 'JEWELRY SHOP') {
+    for (const x of [-1.4, 0, 1.4]) {
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.72, 0.8), darkMat);
+      base.position.set(x, 0.36, -1.6);
+      const glassTop = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.28, 0.75), glassMat);
+      glassTop.position.set(x, 0.86, -1.6);
+      group.add(base, glassTop);
+    }
+  } else if (type === 'DONUT SHOP') {
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.8, 0.5), darkMat);
+    counter.position.set(0, 0.4, -2.6);
+    const tray = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.1, 0.55), glassMat);
+    tray.position.set(0, 0.9, -2.6);
+    const board = new THREE.Mesh(new THREE.BoxGeometry(2.4, 0.5, 0.08), material(0xff9ec4, 0.6));
+    board.position.set(0, 2.0, -3.45);
+    group.add(counter, tray, board);
+  } else {
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 2; i++) {
+        const shelf = new THREE.Mesh(new THREE.BoxGeometry(0.35, 1.5, 1.3), darkMat);
+        shelf.position.set(side * 2.05, 0.75, -1.1 - i * 1.4);
+        const shelfA = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.06, 1.25), frameMat);
+        shelfA.position.set(side * 1.9, 0.85, -1.1 - i * 1.4);
+        const shelfB = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.06, 1.25), frameMat);
+        shelfB.position.set(side * 1.9, 1.25, -1.1 - i * 1.4);
+        group.add(shelf, shelfA, shelfB);
+      }
+    }
+    const fridge = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.3, 0.7), material(0xdfe8ec, 0.5, 0.2));
+    fridge.position.set(-1.6, 0.65, -2.9);
+    group.add(fridge);
+  }
+  const lamp = new THREE.PointLight(0xffe1b0, 1.0, 9, 2);
+  lamp.position.set(0, 2.7, -1.6);
+  group.add(lamp);
+  scene.add(group);
+  group.updateMatrixWorld(true);
+  addCityColliderMesh(leftWall);
+  addCityColliderMesh(rightWall);
+  addCityColliderMesh(backWall);
+  addCityGroundMesh(floorMesh);
+  const openingWorld = group.localToWorld(new THREE.Vector3(0, 0, 0));
+  const halfAlong = openingWidth / 2 + 0.1;
+  const depth = 0.8;
+  const volume = site.axial
+    ? { minX: openingWorld.x - depth, maxX: openingWorld.x + depth, minZ: openingWorld.z - halfAlong, maxZ: openingWorld.z + halfAlong }
+    : { minX: openingWorld.x - halfAlong, maxX: openingWorld.x + halfAlong, minZ: openingWorld.z - depth, maxZ: openingWorld.z + depth };
+  volume.minY = site.y - 0.3;
+  volume.maxY = site.y + openingHeight;
+  carveWallBoxesForDoorway(volume, site.axial ? 'z' : 'x');
+  const interior = group.localToWorld(new THREE.Vector3(0, 0, -1.7));
+  const doorWorld = group.localToWorld(new THREE.Vector3(0, 0, 1.1));
+  cityEnterableBuildings.push({
+    type, name: spec.label, group, interior, doorWorld, doorHinge, doorOpen: false,
+    interiorLocal: { halfWidth: 2.2, minZ: -3.45, maxZ: -0.05, height: 2.9 },
+    loot: spec.loot, wanted: spec.wanted, robbed: false
+  });
+}
+function createMapDoorwayBuildings() {
+  if (cityEnterableBuildings.length) return;
+  const sites = findMapBuildingSites(4);
+  const types = ['BANK', 'JEWELRY SHOP', 'CORNER STORE', 'DONUT SHOP'];
+  sites.forEach((site, index) => buildMapDoorwayBuilding(types[index % types.length], site));
+  console.info('Shop entrances cut into the map buildings:', cityEnterableBuildings.map((building) => building.name));
+}
+function cityBuildingAt(position) {
+  for (const building of cityEnterableBuildings) {
+    building.group.updateWorldMatrix(true,false);
+    const local=building.group.worldToLocal(position.clone());
+    const room=building.interiorLocal;
+    if (room&&Math.abs(local.x)<room.halfWidth&&local.z<room.maxZ&&local.z>room.minZ&&local.y<room.height) return building;
+  }
+  return null;
+}
+function cityInteractionPrompt() {
+  if (!cityAvatar) return 'F · ENTER VEHICLE · E · ROB';
+  const building=cityBuildingAt(cityAvatar.position);
+  if (building) return building.robbed?building.name+' · CLEANED OUT':'E · ROB '+building.name;
+  const door=nearbyBuildingDoor();
+  if (door) return 'E · '+(door.doorOpen?'CLOSE':'OPEN')+' DOOR';
+  if (cityBoatRig&&cityAvatar.position.distanceTo(cityBoatRig.position)<8) return 'F · BOARD BOAT';
+  if (cityPlaneRig&&cityAvatar.position.distanceTo(cityPlaneRig.position)<8) return 'F · BOARD PLANE';
+  if (cityParkedCar&&cityAvatar.position.distanceTo(cityParkedCar.position)<7) return 'F · ENTER CAR';
+  return 'F · ENTER VEHICLE · E · STEAL CAR';
+}
+const cityFootCameraAnchor=new THREE.Object3D();
+function updateCityFootCamera(dt) {
+  if (!cityAvatar) return;
+  cityFootCameraAnchor.position.copy(cityAvatar.position);
+  cityFootCameraAnchor.rotation.set(0,cityFootHeading,0);
+  cityFootCameraAnchor.scale.setScalar(0.33);
+  cityFootCameraAnchor.updateMatrixWorld(true);
+  applyCameraMode(camera,cityFootCameraAnchor,dt,1,{offsetScale:0.62});
+  if (camera.position.y<cityAvatar.position.y+0.16) camera.position.y=cityAvatar.position.y+0.16;
+  cameraShake=THREE.MathUtils.damp(cameraShake,0,7,dt);
+  if (cameraShake>0.01) camera.position.x+=Math.sin(performance.now()*0.03)*cameraShake*0.1;
+}
+function nearbyBuildingDoor() {
+  if (!cityAvatar) return null;
+  const inside=cityBuildingAt(cityAvatar.position);
+  let best=null,bestDistance=2.4;
+  for (const building of cityEnterableBuildings) {
+    if (!building.doorWorld||building===inside) continue;
+    const distance=cityAvatar.position.distanceTo(building.doorWorld);
+    if (distance<bestDistance) { best=building;bestDistance=distance; }
+  }
+  return best;
+}
+function toggleNearbyDoor() {
+  const building=nearbyBuildingDoor();
+  if (!building) return false;
+  building.doorOpen=!building.doorOpen;
+  showCityHint(building.name+' · '+(building.doorOpen?'DOOR OPEN':'DOOR CLOSED'));
+  return true;
+}
+function updateBuildingDoors(dt) {
+  for (const building of cityEnterableBuildings) {
+    if (!building.doorHinge) continue;
+    building.doorHinge.rotation.y=THREE.MathUtils.damp(building.doorHinge.rotation.y,building.doorOpen?-1.5:0,7,dt);
+  }
+}
+function startCityRobbery() {
+  if (!cityOnFoot||!cityAvatar||cityRobbery) return false;
+  const building=cityBuildingAt(cityAvatar.position);
+  if (!building) return false;
+  if (building.robbed) { showCityHint(building.name+' IS ALREADY CLEANED OUT'); return true; }
+  cityRobbery={building,progress:0};
+  showCityHint('ROBBING '+building.name+' · STAY INSIDE');
+  return true;
+}
+function updateCityRobbery(dt) {
+  if (!cityRobbery) { if (cityRobberyHud) cityRobberyHud.style.display='none'; return; }
+  if (!cityRobberyHud) {
+    cityRobberyHud=document.createElement('div');
+    cityRobberyHud.id='city-robbery-hud';
+    Object.assign(cityRobberyHud.style,{position:'fixed',left:'50%',bottom:'176px',transform:'translateX(-50%)',zIndex:'44',padding:'9px 16px',borderRadius:'9px',background:'rgba(70,14,16,.92)',border:'1px solid rgba(255,150,120,.45)',color:'#ffe6df',font:'700 12px Arial,sans-serif',letterSpacing:'1px',pointerEvents:'none'});
+    document.body.appendChild(cityRobberyHud);
+  }
+  const building=cityRobbery.building;
+  if (!cityOnFoot||!cityAvatar||cityBuildingAt(cityAvatar.position)!==building) {
+    cityRobbery=null;cityRobberyHud.style.display='none';
+    showCityHint('ROBBERY CANCELLED');
+    return;
+  }
+  cityRobbery.progress=Math.min(1,cityRobbery.progress+dt/3.4);
+  cityRobberyHud.style.display='block';
+  cityRobberyHud.textContent='ROBBING '+building.name+' · '+Math.round(cityRobbery.progress*100)+'%';
+  if (cityRobbery.progress>=1) {
+    cityRobbery=null;cityRobberyHud.style.display='none';
+    building.robbed=true;
+    awardCredits(building.loot);
+    cityWantedLevel=Math.min(5,Math.max(2,cityWantedLevel+building.wanted+1));
+    cityWantedReason='ARMED ROBBERY · '+building.name;
+    cityLawbreakingTime=0;cityPoliceSpawnTimer=0;
+    updateCityChaseReasonHud();
+    spawnCityPolice();spawnCityPolice();
+    showCityHint('LOOT +'+building.loot+' CREDITS · POLICE ALERTED',3200);
+    playTone(880,0.18,'square',0.05);
+  }
+}
+
+// --- boarding, exiting, boat and aircraft physics ---------------------------
+function tryBoardCitySpecialVehicle() {
+  if (!cityAvatar) return false;
+  let target=null,kind=null,bestDistance=8;
+  for (const [rig,rigKind] of [[cityBoatRig,'boat'],[cityPlaneRig,'plane']]) {
+    if (!rig) continue;
+    const distance=cityAvatar.position.distanceTo(rig.position);
+    if (distance<bestDistance) { target=rig;kind=rigKind;bestDistance=distance; }
+  }
+  if (!target) return false;
+  if (kind==='plane'&&!planeGrounded) { showCityHint('THE PLANE IS AIRBORNE'); return true; }
+  if (cityAvatar) { scene.remove(cityAvatar);cityAvatar=null; }
+  cityOnFoot=false;
+  cityPilotedKind=kind;
+  citySpeedMps=0;cityDriftSlip=0;actualSpeed=0;
+  player.visible=false;
+  if (kind==='boat') {
+    boatHeading=target.rotation.y;boatSpeedMps=0;cityHeading=boatHeading;
+    player.position.copy(target.position);
+    showCityHint('BOAT · W THROTTLE · SPACE DRIFT · F TO DOCK',3400);
+  } else {
+    planeHeading=target.rotation.y;planeSpeedMps=0;planePitch=0;planeRoll=0;planeVerticalSpeed=0;planeGrounded=true;
+    planeAltitude=target.position.y;cityHeading=planeHeading;
+    player.position.copy(target.position);
+    showCityHint('PLANE · W THROTTLE · ↑ CLIMB · ↓ DESCEND · F TO EXIT',3600);
+  }
+  return true;
+}
+function finishSpecialVehicleExit(spot) {
+  cityPilotedKind='car';
+  cityOnFoot=true;
+  if (!cityAvatar) cityAvatar=createCityAvatar();
+  cityAvatar.position.set(spot.x,spot.y,spot.z);
+  cityFootHeading=cityHeading;
+  cityAvatar.rotation.y=cityFootHeading;
+  player.visible=false;
+  player.position.copy(cityAvatar.position);
+  citySpeedMps=0;cityDriftSlip=0;actualSpeed=0;
+  showCityHint('ON FOOT · F TO BOARD · E TO STEAL / ROB',2800);
+}
+function nearestCityFootHold(x,z,maxRadius=26) {
+  for (let radius=3;radius<=maxRadius;radius+=3) {
+    for (let i=0;i<12;i++) {
+      const angle=i*Math.PI/6;
+      const px=x+Math.sin(angle)*radius,pz=z+Math.cos(angle)*radius;
+      const groundY=cityGroundHeightAt(px,pz);
+      if (groundY===null||cityIsWaterAt(px,pz,groundY)||cityPositionBlocked(px,pz,groundY)) continue;
+      return {x:px,y:groundY,z:pz};
+    }
+  }
+  return null;
+}
+function exitCityBoat() {
+  const rig=cityBoatRig;
+  if (!rig) { finishSpecialVehicleExit({x:player.position.x,y:citySafeGroundY(player.position.x,player.position.z),z:player.position.z}); return; }
+  const spot=nearestCityFootHold(rig.position.x,rig.position.z,30);
+  if (!spot) { showCityHint('MOVE THE BOAT CLOSER TO SHORE'); return; }
+  finishSpecialVehicleExit(spot);
+}
+function exitCityPlane() {
+  if (!planeGrounded) { showCityHint('LAND THE PLANE FIRST'); return; }
+  const rig=cityPlaneRig;
+  const spot=rig?nearestCityFootHold(rig.position.x,rig.position.z,16):null;
+  finishSpecialVehicleExit(spot||{x:player.position.x,y:citySafeGroundY(player.position.x,player.position.z),z:player.position.z});
+}
+function emitBoatWake(rig,dt) {
+  if (Math.abs(boatSpeedMps)<1.2||particles.length>110) return;
+  rig.userData.wakeTimer=Math.max(0,(rig.userData.wakeTimer||0)-dt);
+  if (rig.userData.wakeTimer>0) return;
+  rig.userData.wakeTimer=0.07;
+  const puff=new THREE.Mesh(new THREE.SphereGeometry(0.12+Math.random()*0.08,6,5),new THREE.MeshBasicMaterial({color:0xdff2fb,transparent:true,opacity:0.34,depthWrite:false}));
+  puff.position.copy(rig.localToWorld(new THREE.Vector3((Math.random()-0.5)*0.7,0.02,-2.4)));
+  scene.add(puff);
+  particles.push({mesh:puff,velocity:new THREE.Vector3((Math.random()-0.5)*0.6,0.16,0),life:0.7+Math.random()*0.3,maxLife:1,smoke:true,smokeOpacity:0.34,startScale:puff.scale.x});
+}
+function cityStructureBlockedAt(x,y,z,radius=1.4) {
+  if (cityWallCellBlocksPoint(x, z, radius, y - 0.4, y + 0.4)) return true;
+  for (const box of cityWallBoxesNear(x, z, radius)) {
+    if (y + 0.4 < box.minY || y - 0.4 > box.maxY) continue;
+    if (x + radius < box.minX || x - radius > box.maxX || z + radius < box.minZ || z - radius > box.maxZ) continue;
+    return true;
+  }
+  return false;
+}
+function updateCityCameraRig(dt,rig,offsetScale=1.2) {
+  cityCameraAnchor.position.copy(rig.position);
+  cityCameraAnchor.rotation.set(0,rig.rotation.y,0);
+  cityCameraAnchor.scale.copy(rig.scale);
+  cityCameraAnchor.updateMatrixWorld(true);
+  applyCameraMode(camera,cityCameraAnchor,dt,1,{offsetScale});
+  cameraShake=THREE.MathUtils.damp(cameraShake,0,7,dt);
+  if (cameraShake>0.01) camera.position.x+=Math.sin(performance.now()*0.03)*cameraShake*0.12;
+}
+function updateCityDrivingHud(dt,speedKmh,stats) {
+  const fast=THREE.MathUtils.clamp(speedKmh/Math.max(1,stats.maxSpeed),0,1);
+  $('score').textContent=Math.floor(score).toLocaleString();
+  $('speed').textContent=Math.round(speedKmh).toString();
+  $('nitro-fill').style.width=nitro+'%';
+  $('nitro-label').textContent=nitroActive?'BOOST':nitro>99?'READY':'CHARGING';
+  $('speed-lines').style.opacity=String(fast*0.5);
+  updateCityVehicleHint(dt);
+  updateCityMinimap(dt);
+  updateHealthHudVisibility();
+  updateProgression();
+  updateAudio();
+  if (hitCooldown>0) hitCooldown-=dt;
+}
+function updateCityTrafficBots(dt,collideWithPlayer=true) {
+  cityTrafficSpawnTimer-=dt;
+  if (cityTraffic.length<CITY_TRAFFIC_TARGET&&cityTrafficSpawnTimer<=0) {
+    spawnCityTraffic();
+    cityTrafficSpawnTimer=0.28;
+  }
+  for (let botIndex=cityTraffic.length-1;botIndex>=0;botIndex--) {
+    const bot=cityTraffic[botIndex];
+    const distanceToPlayer=Math.hypot(bot.mesh.position.x-player.position.x,bot.mesh.position.z-player.position.z);
+    if (distanceToPlayer>330) {
+      scene.remove(bot.mesh);
+      cityTraffic.splice(botIndex,1);
+      continue;
+    }
+    updateCityTrafficLod(bot.mesh,distanceToPlayer);
+    const speed=cityAiSpeed(bot,bot.targetSpeed,dt,true);
+    advanceCityRoadVehicle(bot,speed,dt);
+    for (const wheel of bot.mesh.userData.wheels||[]) wheel.rotation.x+=speed*dt;
+    if (collideWithPlayer&&cityVehicleCollision(player,bot.mesh,Math.abs(citySpeedMps))&&hitCooldown<=0) {
+      recoilCityPlayer(Math.abs(citySpeedMps),3);
+    }
+  }
+}
+function updateCityLaw(dt,speedKmh,options={}) {
+  const collide=options.collide!==false;
+  if (speedKmh>125) cityLawbreakingTime+=dt;
+  else cityLawbreakingTime=Math.max(0,cityLawbreakingTime-dt*1.4);
+  if (cityLawbreakingTime>2.5) {
+    const previousWantedLevel=cityWantedLevel;
+    cityWantedLevel=Math.min(5,Math.max(cityWantedLevel,1+Math.floor((speedKmh-125)/35)));
+    if (previousWantedLevel===0&&cityWantedLevel>0) cityWantedReason='SPEEDING OVER 125 KM/H';
+    cityLawbreakingTime=0;
+  }
+  if (!cityCrimeHud) {
+    cityCrimeHud=document.createElement('div');
+    Object.assign(cityCrimeHud.style,{position:'fixed',top:'14px',left:'14px',zIndex:'42',padding:'8px 11px',borderRadius:'8px',background:'rgba(5,12,20,.82)',color:'#fff',font:'bold 13px Arial',pointerEvents:'none'});
+    document.body.appendChild(cityCrimeHud);
+  }
+  cityCrimeHud.style.display=cityWantedLevel?'block':'none';
+  cityCrimeHud.textContent='WANTED '+ '★'.repeat(cityWantedLevel);
+  updateCityChaseReasonHud();
+  cityPoliceSpawnTimer-=dt;
+  if (cityWantedLevel>0&&cityPolice.filter((p)=>!p.disabled).length<Math.min(6,cityWantedLevel+1)&&cityPoliceSpawnTimer<=0) {
+    spawnCityPolice();cityPoliceSpawnTimer=5.5;
+  }
+  for (const cop of cityPolice) {
+    if (cop.disabled) continue;
+    const dx=player.position.x-cop.mesh.position.x,dz=player.position.z-cop.mesh.position.z;
+    updateCityTrafficLod(cop.mesh,Math.hypot(dx,dz));
+    const desired=Math.atan2(dx,dz);
+    const speed=cityAiSpeed(cop,cityWantedLevel?Math.min(43,29+cityWantedLevel*2)*VEHICLE_SPEED_SCALE:0,dt,false);
+    advanceCityRoadVehicle(cop,speed,dt,desired);
+    if (collide&&cityVehicleCollision(player,cop.mesh,Math.abs(citySpeedMps))&&hitCooldown<=0) {
+      recoilCityPlayer(Math.abs(citySpeedMps),4+cityWantedLevel);
+    }
+  }
+  if (cityWantedLevel>0&&cityLawbreakingTime===0&&speedKmh<85) {
+    cityPoliceSpawnTimer-=dt*0.35;
+    if (cityPoliceSpawnTimer<-18) { cityWantedLevel=0;cityWantedReason='';updateCityChaseReasonHud();for (const cop of cityPolice){scene.remove(cop.mesh);cop.disabled=true;} }
+  }
+}
+function spawnCityPoliceBoat() {
+  if (cityPoliceBoats.filter((boat)=>!boat.disabled).length>=2) return;
+  const water=cityWaterSampleNear(player.position.x,player.position.z,8,170);
+  if (!water) return;
+  const rig=createSpeedBoat({police:true,name:'police_boat'});
+  rig.position.set(water.x,water.y+0.06,water.z);
+  rig.rotation.y=Math.atan2(player.position.x-water.x,player.position.z-water.z);
+  scene.add(rig);
+  cityPoliceBoats.push({mesh:rig,heading:rig.rotation.y,speed:0,disabled:false});
+}
+function updateCityPoliceBoats(dt) {
+  if (cityWantedLevel<=0) {
+    for (const boat of cityPoliceBoats) scene.remove(boat.mesh);
+    cityPoliceBoats.length=0;
+    return;
+  }
+  if (cityPilotedKind==='boat'&&cityPoliceBoats.length<Math.min(2,cityWantedLevel)) spawnCityPoliceBoat();
+  for (const boat of cityPoliceBoats) {
+    const dx=player.position.x-boat.mesh.position.x,dz=player.position.z-boat.mesh.position.z;
+    const distance=Math.hypot(dx,dz);
+    const desired=Math.atan2(dx,dz);
+    boat.heading+=THREE.MathUtils.clamp(Math.atan2(Math.sin(desired-boat.heading),Math.cos(desired-boat.heading)),-1.4*dt,1.4*dt);
+    const targetSpeed=(distance<45?24+cityWantedLevel*3:30)*VEHICLE_SPEED_SCALE;
+    boat.speed=THREE.MathUtils.damp(boat.speed,targetSpeed,1.4,dt);
+    const nextX=boat.mesh.position.x+Math.sin(boat.heading)*boat.speed*dt;
+    const nextZ=boat.mesh.position.z+Math.cos(boat.heading)*boat.speed*dt;
+    const waterY=cityWaterHeightAt(nextX,nextZ);
+    if (waterY!==null) boat.mesh.position.set(nextX,waterY+0.06,nextZ);
+    else boat.speed*=0.4;
+    boat.mesh.rotation.y=boat.heading;
+    if (boat.mesh.userData.propeller) boat.mesh.userData.propeller.rotation.z+=dt*(4+boat.speed*2);
+    if (boat.mesh.userData.policeLightParts) {
+      const phase=Math.floor(performance.now()/170)%2;
+      boat.mesh.userData.policeLightParts[0].visible=phase===0;
+      boat.mesh.userData.policeLightParts[1].visible=phase===1;
+    }
+    if (distance<4.2&&hitCooldown<=0) {
+      recoilCityPlayer(Math.abs(boatSpeedMps),3+cityWantedLevel);
+      cameraShake=Math.max(cameraShake,0.5);
+    }
+  }
+}
+function updateCityBoat(dt,stats) {
+  const rig=cityBoatRig;
+  if (!rig) { cityPilotedKind='car';return; }
+  ensureTakedownHud();
+  nitroActive=keys.nitro&&nitro>0&&!keys.brake;
+  nitro=THREE.MathUtils.clamp(nitro+(nitroActive?-34:8)*dt,0,100);
+  const maxSpeed=(stats.maxSpeed*0.62+(nitroActive?26*VEHICLE_SPEED_SCALE:0))/3.6;
+  const throttle=keys.accelerate||autoAccel;
+  if (keys.brake) boatSpeedMps=Math.max(0,boatSpeedMps-(stats.braking/3.6*0.5+1.2)*dt);
+  else if (throttle) boatSpeedMps=Math.min(maxSpeed,boatSpeedMps+stats.acceleration/3.6*0.42*(nitroActive?1.6:1)*dt);
+  else boatSpeedMps=THREE.MathUtils.damp(boatSpeedMps,0,0.35,dt);
+  const steer=(keys.left?1:0)-(keys.right?1:0);
+  const turnRate=Math.min(1.0,5.2/Math.max(4,boatSpeedMps))*(keys.drift?1.55:1);
+  boatHeading=THREE.MathUtils.euclideanModulo(boatHeading+steer*turnRate*dt*Math.sign(boatSpeedMps||1)+Math.PI,Math.PI*2)-Math.PI;
+  const driftSlip=keys.drift&&steer?steer*Math.min(2.6,boatSpeedMps*0.16):0;
+  cityDriftSlip=THREE.MathUtils.damp(cityDriftSlip,driftSlip,2.1,dt);
+  const forwardVector=new THREE.Vector3(Math.sin(boatHeading),0,Math.cos(boatHeading));
+  const sideVector=new THREE.Vector3(Math.cos(boatHeading),0,-Math.sin(boatHeading));
+  const next=rig.position.clone().addScaledVector(forwardVector,boatSpeedMps*dt).addScaledVector(sideVector,cityDriftSlip*dt);
+  const waterY=cityWaterHeightAt(next.x,next.z);
+  if (waterY===null) {
+    const impact=Math.abs(boatSpeedMps);
+    boatSpeedMps=-Math.sign(boatSpeedMps||1)*Math.min(3.2,impact*0.3);
+    cityDriftSlip*=-0.2;
+    if (impact>4.5) { recoilCityPlayer(impact,3);cameraShake=Math.max(cameraShake,0.4); }
+  } else {
+    rig.position.x=next.x;rig.position.z=next.z;
+    rig.position.y=waterY+0.06+Math.sin(performance.now()*0.0021)*0.05;
+  }
+  rig.rotation.y=boatHeading;
+  rig.rotation.z=THREE.MathUtils.damp(rig.rotation.z,-steer*0.14,3.4,dt);
+  rig.rotation.x=THREE.MathUtils.damp(rig.rotation.x,THREE.MathUtils.clamp(-boatSpeedMps*0.006,-0.09,0.05),3,dt);
+  if (rig.userData.propeller) rig.userData.propeller.rotation.z+=dt*(4+Math.abs(boatSpeedMps)*2.4);
+  emitBoatWake(rig,dt);
+  citySpeedMps=boatSpeedMps;
+  cityHeading=boatHeading;
+  actualSpeed=Math.abs(boatSpeedMps)*3.6;
+  player.position.copy(rig.position);
+  player.rotation.y=boatHeading;
+  cityDistance+=Math.abs(boatSpeedMps)*dt;
+  score=Math.floor(cityDistance);
+  updateCityLaw(dt,actualSpeed,{collide:true});
+  updateCityTrafficBots(dt,false);
+  updateCityPoliceBoats(dt);
+  updateCityCameraRig(dt,rig,1.45);
+  updateCityDrivingHud(dt,actualSpeed,stats);
+}
+function updateCityAircraft(dt,stats) {
+  const rig=cityPlaneRig;
+  if (!rig) { cityPilotedKind='car';return; }
+  ensureTakedownHud();
+  nitroActive=keys.nitro&&nitro>0&&!keys.brake;
+  nitro=THREE.MathUtils.clamp(nitro+(nitroActive?-34:8)*dt,0,100);
+  const maxSpeed=(stats.maxSpeed*1.7+(nitroActive?45*VEHICLE_SPEED_SCALE:0))/3.6;
+  const thrust=stats.acceleration/3.6*0.55;
+  const throttle=keys.accelerate||autoAccel;
+  if (keys.brake) planeSpeedMps=Math.max(0,planeSpeedMps-(planeGrounded?3.2:1.4)*dt);
+  else if (throttle) planeSpeedMps=Math.min(maxSpeed,planeSpeedMps+thrust*(nitroActive?1.7:1)*dt);
+  else planeSpeedMps=Math.max(0,planeSpeedMps-0.45*dt);
+  const steer=(keys.left?1:0)-(keys.right?1:0);
+  if (planeSpeedMps>1.2) planeHeading=THREE.MathUtils.euclideanModulo(planeHeading+steer*(0.42+Math.min(0.4,planeSpeedMps/45))*(planeGrounded?0.7:1)*dt+Math.PI,Math.PI*2)-Math.PI;
+  planeRoll=THREE.MathUtils.damp(planeRoll,-steer*(planeGrounded?0.06:0.4),2.6,dt);
+  if (planeGrounded&&planeSpeedMps>16&&(keys.pitchUp||(throttle&&planeSpeedMps>22))) {
+    planeGrounded=false;
+    planeVerticalSpeed=3.2;
+    showCityHint('AIRBORNE · ↑ CLIMB · ↓ DESCEND · F TO LAND',3000);
+  }
+  if (planeGrounded) {
+    planePitch=THREE.MathUtils.damp(planePitch,0,4,dt);
+    const groundY=cityGroundHeightAt(rig.position.x,rig.position.z)??citySafeGroundY(rig.position.x,rig.position.z);
+    planeAltitude=groundY+0.2;
+    const nextX=rig.position.x+Math.sin(planeHeading)*planeSpeedMps*dt;
+    const nextZ=rig.position.z+Math.cos(planeHeading)*planeSpeedMps*dt;
+    const path=cityGroundPathStatus(rig.position.x,rig.position.z,nextX,nextZ,groundY,0.9);
+    const blocked=!path.supported||cityBuildingBlocksPath({x:rig.position.x,z:rig.position.z},{x:nextX,z:nextZ},groundY,rig);
+    if (blocked) {
+      const impact=planeSpeedMps;
+      planeSpeedMps*=0.2;
+      if (impact>2) recoilCityPlayer(impact*2,2);
+    } else {
+      rig.position.x=nextX;rig.position.z=nextZ;
+      planeAltitude=(path.groundY??groundY)+0.2;
+    }
+  } else {
+    planePitch=THREE.MathUtils.damp(planePitch,keys.pitchUp?0.42:keys.pitchDown?-0.5:0.02,2.2,dt);
+    const stall=9;
+    planeVerticalSpeed=THREE.MathUtils.clamp(planeSpeedMps*Math.sin(planePitch)-(planeSpeedMps<stall?(stall-planeSpeedMps)*0.9:0),-15,18);
+    planeAltitude+=planeVerticalSpeed*dt;
+    const altitudeCeiling=cityGroundCeilingY+80;
+    if (planeAltitude>altitudeCeiling) { planeAltitude=altitudeCeiling;planeVerticalSpeed=Math.min(0,planeVerticalSpeed); }
+    rig.position.x+=Math.sin(planeHeading)*planeSpeedMps*dt;
+    rig.position.z+=Math.cos(planeHeading)*planeSpeedMps*dt;
+    if (cityStructureBlockedAt(rig.position.x,planeAltitude,rig.position.z,1.6)) {
+      recoilCityPlayer(planeSpeedMps*2,12);
+      planeSpeedMps*=0.4;
+      showCityHint('STRUCTURE IMPACT');
+    }
+    const surfaceY=cityGroundHeightAt(rig.position.x,rig.position.z)??citySafeGroundY(rig.position.x,rig.position.z);
+    const waterY=cityWaterHeightAt(rig.position.x,rig.position.z);
+    const landingY=waterY!==null&&waterY>surfaceY?waterY:surfaceY;
+    if (planeAltitude<=landingY+0.25) {
+      const sink=Math.max(0,-planeVerticalSpeed);
+      planeAltitude=landingY+0.2;
+      if (waterY!==null&&waterY>surfaceY+0.05) {
+        planeSpeedMps=0;planeGrounded=true;damagePlayer(30);
+        showCityHint('DITCHED IN THE WATER · PLANE DAMAGED',3200);
+      } else if (sink>6||Math.abs(planeRoll)>0.55) {
+        damagePlayer(25);planeSpeedMps=Math.min(planeSpeedMps,4);planeGrounded=true;
+        showCityHint('HARD LANDING · DAMAGE TAKEN',3000);
+      } else {
+        planeGrounded=true;
+        showCityHint('LANDED · TAXI OR PRESS F TO EXIT',3000);
+      }
+      planeVerticalSpeed=0;planePitch=0;
+    }
+  }
+  rig.position.y=planeAltitude;
+  rig.rotation.set(planePitch,planeHeading,planeRoll);
+  if (rig.userData.propeller) rig.userData.propeller.rotation.z+=dt*(6+planeSpeedMps*3.5);
+  actualSpeed=planeSpeedMps*3.6;
+  cityHeading=planeHeading;
+  citySpeedMps=planeSpeedMps;
+  player.position.copy(rig.position);
+  player.rotation.y=planeHeading;
+  cityDistance+=planeSpeedMps*dt;
+  score=Math.floor(cityDistance);
+  updateCityLaw(dt,actualSpeed,{collide:planeGrounded});
+  updateCityTrafficBots(dt,false);
+  updateCityPoliceBoats(dt);
+  updateCityCameraRig(dt,rig,2.2);
+  updateCityDrivingHud(dt,actualSpeed,stats);
+}
+
 // Hide the old mode picker: the game now has only the police-escape mode.
 const modePicker = $('mode-escape')?.parentElement;
 if (modePicker) modePicker.style.display = 'none';
@@ -4363,6 +6500,7 @@ else if (audioContext) engineGain.gain.setTargetAtTime(0, audioContext.currentTi
 syncSettings();
 createEnvironment();
 createPlayer();
+cityCarRig=player;
 setNight(night);
 setLocation(locationIndex);
 setWeather(weatherMode);
@@ -4388,3 +6526,137 @@ window.setTimeout(loadRoadsideModels, 0);
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 120));
 animate();
+
+// Debug hook used by automated checks; it only reads state.
+window.__cityDock = () => cityDockSpawn();
+window.__citySimBots = (seconds = 20) => {
+  const start = cityTraffic.map((bot) => ({ x: bot.mesh.position.x, z: bot.mesh.position.z }));
+  const steps = Math.max(1, Math.round(seconds * 60));
+  for (let i = 0; i < steps; i++) {
+    for (const bot of cityTraffic) advanceCityRoadVehicle(bot, cityAiSpeed(bot, bot.targetSpeed, 1 / 60, true), 1 / 60);
+  }
+  return window.__cityTraffic().map((row, index) => ({
+    ...row,
+    travelled: +Math.hypot(row.x - start[index].x, row.z - start[index].z).toFixed(1)
+  }));
+};
+window.__cityTraffic = () => cityTraffic.map((bot) => {
+  const x = bot.mesh.position.x, z = bot.mesh.position.z;
+  return {
+    x: +x.toFixed(1), z: +z.toFixed(1),
+    yaw: +bot.mesh.rotation.y.toFixed(2),
+    heading: +(bot.heading ?? 0).toFixed(2),
+    speed: +(bot.speed ?? 0).toFixed(2),
+    targetSpeed: +(bot.targetSpeed ?? 0).toFixed(2),
+    onRoad: cityRoadHeightAt({ x, z, mesh: bot.roadMesh }) !== null,
+    nextRoad: (() => { const y = cityRoadHeightAt({ x: x + Math.sin(bot.heading ?? 0) * 0.15, z: z + Math.cos(bot.heading ?? 0) * 0.15, mesh: bot.roadMesh }); return y !== null; })(),
+    nextBlocked: (() => {
+      const h = bot.heading ?? 0;
+      const nx = x + Math.sin(h) * 0.15, nz = z + Math.cos(h) * 0.15;
+      const y = cityRoadHeightAt({ x: nx, z: nz, mesh: bot.roadMesh });
+      return y === null ? null : cityBuildingBlocksPath({ x, z }, { x: nx, z: nz }, y, bot.mesh);
+    })(),
+    blocked: cityBuildingBlocksPath({ x, z }, { x: x + Math.sin(bot.heading ?? 0) * 2, z: z + Math.cos(bot.heading ?? 0) * 2 }, bot.mesh.position.y, bot.mesh)
+  };
+});
+window.__cityDebug = () => {
+  const p = player;
+  const halfWidth = p?.userData?.collisionHalfWidth ?? 0.5;
+  const halfLength = p?.userData?.collisionHalfLength ?? 0.9;
+  const halfHeight = p?.userData?.collisionHalfHeight ?? 0.6;
+  return {
+    frames: window.__cityFrames || 0,
+    onFoot: !!cityOnFoot,
+    speed: citySpeedMps,
+    heading: cityHeading,
+    x: p ? +p.position.x.toFixed(3) : null,
+    y: p ? +p.position.y.toFixed(3) : null,
+    z: p ? +p.position.z.toFixed(3) : null,
+    groundY: p ? cityGroundHeightAt(p.position.x, p.position.z) : null,
+    onRoad: p ? cityRoadHeightAt({ x: p.position.x, z: p.position.z, mesh: CITY_ROAD_SURFACE_MARKER }) !== null : null,
+    wallCells: cityWallCellGrid.size,
+    shops: cityEnterableBuildings.length,
+    wallBoxes: cityWallBoxes.length,
+    boat: cityBoatRig ? { x: +cityBoatRig.position.x.toFixed(1), z: +cityBoatRig.position.z.toFixed(1) } : null,
+    plane: cityPlaneRig ? { x: +cityPlaneRig.position.x.toFixed(1), z: +cityPlaneRig.position.z.toFixed(1) } : null,
+    footprintBlocked: p && cityCollisionCount
+      ? cityFootprintBlocked(p.position.x, p.position.z, halfWidth, halfLength, p.rotation.y, p.position.y - 0.1, p.position.y + Math.max(0.55, halfHeight * 2))
+      : null
+  };
+};
+
+// Performance snapshot: draw-call and triangle counts plus a per-frame CPU
+// timing for the simulation half of the loop (everything except the GPU draw).
+window.__cityPerf = () => {
+  const info = renderer.info;
+  let meshes = 0, visibleMeshes = 0, transparentMeshes = 0, hidden = 0, lights = 0;
+  scene.traverse((object) => {
+    if (object.isLight) lights++;
+    if (!object.visible) hidden++;
+    if (!object.isMesh) return;
+    meshes++;
+    if (object.visible) visibleMeshes++;
+    if (object.material && !Array.isArray(object.material) && object.material.transparent) transparentMeshes++;
+  });
+  return {
+    drawCalls: info.render.calls,
+    triangles: info.render.triangles,
+    meshes, visibleMeshes, transparentMeshes, hidden, lights,
+    pixelRatio: renderPixelRatio,
+    groundCache: cityGroundHeightCache.size,
+    cityTraffic: cityTraffic.length,
+    cityPolice: cityPolice.filter((cop) => !cop.disabled).length,
+    highwayTraffic: traffic.length,
+    trafficFleet: trafficVehicles.length
+  };
+};
+window.__citySceneRoots = () => scene.children.map((root) => {
+  let meshes = 0, tris = 0;
+  root.traverse((object) => {
+    if (!object.isMesh || !object.geometry) return;
+    meshes++;
+    tris += (object.geometry.index ? object.geometry.index.count : (object.geometry.attributes.position?.count || 0)) / 3;
+  });
+  return { name: root.name || root.type, meshes, tris: Math.round(tris), visible: root.visible };
+}).sort((a, b) => b.tris - a.tris);
+window.__cityPerfHeavy = (limit = 12) => {
+  const rows = [];
+  scene.traverse((object) => {
+    if (!object.isMesh || !object.geometry) return;
+    const geometry = object.geometry;
+    const tris = (geometry.index ? geometry.index.count : (geometry.attributes.position?.count || 0)) / 3;
+    let root = object;
+    while (root.parent && root.parent !== scene) root = root.parent;
+    rows.push({ name: object.name || '(unnamed)', tris: Math.round(tris), group: root.name || root.type, visible: object.visible });
+  });
+  rows.sort((a, b) => b.tris - a.tris);
+  const groups = new Map();
+  for (const row of rows) {
+    const entry = groups.get(row.group) || { group: row.group, tris: 0, meshes: 0, visibleTris: 0 };
+    entry.tris += row.tris; entry.meshes++;
+    if (row.visible) entry.visibleTris += row.tris;
+    groups.set(row.group, entry);
+  }
+  return {
+    total: rows.reduce((sum, row) => sum + row.tris, 0),
+    groups: [...groups.values()].sort((a, b) => b.tris - a.tris).slice(0, 10),
+    top: rows.slice(0, limit)
+  };
+};
+window.__cityPerfCpu = (frames = 60) => {
+  const started = performance.now();
+  for (let i = 0; i < frames; i++) update(1 / 60);
+  return +((performance.now() - started) / frames).toFixed(2);
+};
+
+// Deterministic step-through used by the automated collision checks. It feeds
+// the real update loop fixed 1/60 s frames without touching game rules.
+window.__cityTest = (seconds, controls = {}) => {
+  const saved = {};
+  for (const key of Object.keys(keys)) saved[key] = keys[key];
+  Object.assign(keys, controls);
+  const count = Math.max(1, Math.round(seconds * 60));
+  for (let i = 0; i < count; i++) update(1 / 60);
+  Object.assign(keys, saved);
+  return window.__cityDebug();
+};
