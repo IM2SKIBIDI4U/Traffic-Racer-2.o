@@ -4111,15 +4111,12 @@ function createOpenCityWorld() {
   cityRenderAlwaysCount = 0;
   cityRenderStreamTimer = 0;
 
-  // The city GLB is 18 MB, which is over the Sites per-file upload limit, so
-  // the hosted build loads it from the repository's raw host (CORS enabled).
-  // The local copy is still preferred for offline development.
-  const localMapFirst = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-  const CITY_MAP_URLS = localMapFirst ? [
-    './assets/drive-for-speed-city.glb',
-    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/main/assets/drive-for-speed-city.glb'
-  ] : [
-    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/main/assets/drive-for-speed-city.glb',
+  // The city map GLB is 18 MB, well over the hosting build's upload budget, so
+  // it is served from the repository's raw host (public, CORS enabled). The URL
+  // is pinned to the commit that still carries the file, so it keeps working
+  // after the model is dropped from the deployable tree.
+  const CITY_MAP_URLS = [
+    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/d84ce77f04c174cb5d55ebcf909e3f7e1e751dd3/assets/drive-for-speed-city.glb',
     './assets/drive-for-speed-city.glb'
   ];
   const loadCityMap = (sourceIndex) => {
