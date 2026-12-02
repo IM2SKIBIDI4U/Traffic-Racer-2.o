@@ -4,14 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#07111b" />
-  <title>Highway Rush — Traffic Racer</title>
+  <title>Open Sky — Flight Simulator</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=156" />
+  <link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin />
+  <link rel="preconnect" href="https://media.githubusercontent.com" crossorigin />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <script type="importmap">
     {
       "imports": {
         "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
         "three/addons/loaders/GLTFLoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/GLTFLoader.js",
+        "three/addons/loaders/FBXLoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/FBXLoader.js",
         "three/addons/loaders/DRACOLoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/DRACOLoader.js",
         "three/addons/utils/BufferGeometryUtils.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/utils/BufferGeometryUtils.js"
       }
@@ -20,8 +24,8 @@
   <script src="./asset-compat.js"></script>
 </head>
 <body>
-  <main id="game-shell" aria-label="Highway Rush 3D racing game">
-    <canvas id="game-canvas" aria-label="3D highway"></canvas>
+  <main id="game-shell" aria-label="Open Sky 3D flight simulator">
+    <canvas id="game-canvas" aria-label="3D flight simulator"></canvas>
     <div id="speed-lines" aria-hidden="true"></div>
     <section id="hud" aria-live="polite">
       <div class="hud-top">
@@ -31,20 +35,63 @@
       </div>
       <div id="chase-status" class="chase-status">ESCAPE DISTANCE · 0 M</div><div class="hud-bottom">
         <div class="glass nitro-card"><div class="nitro-heading"><span>NITRO</span><span id="nitro-label">READY</span></div><div class="meter"><div id="nitro-fill"></div></div><div class="health-heading"><span>CAR CONDITION</span><b id="health-value">100%</b></div><div class="meter health-meter"><div id="health-bar"></div></div></div>
-        <div class="hud-actions"><span class="glass wallet">◆ <b id="wallet">0</b></span><button id="pause-button" class="glass icon-button" aria-label="Pause game">Ⅱ</button></div>
+        <div class="hud-actions"><span class="glass wallet">◆ <b id="wallet">0</b></span><button id="phone-button" class="glass icon-button phone-button" aria-label="Open phone">▤</button><button id="pause-button" class="glass icon-button" aria-label="Pause game">Ⅱ</button></div>
       </div>
       <div id="near-miss" aria-live="polite">NEAR MISS! <b>+5</b></div><div id="damage-warning">VEHICLE DAMAGED</div><div id="achievement-toast"></div><div id="crash-flash"></div>
     </section>
     <section id="loading-screen" class="overlay loading-screen" role="status" aria-live="polite">
-      <div class="menu-card loading-card"><p class="eyebrow">Preparing your drive</p><h2>HIGHWAY<span> RUSH.</span></h2><div class="loading-spinner" aria-hidden="true"></div><p id="loading-message" class="intro">Loading vehicle model…</p><div id="loading-progress" class="loading-track" role="progressbar" aria-label="Loading vehicle model" aria-valuemin="0" aria-valuemax="100"><div id="loading-fill" class="loading-fill"></div></div></div>
+      <div class="menu-card loading-card"><p class="eyebrow">Preparing your aircraft</p><h2>OPEN<span> SKY.</span></h2><div class="loading-spinner" aria-hidden="true"></div><p id="loading-message" class="intro">Loading aircraft…</p><div id="loading-progress" class="loading-track" role="progressbar" aria-label="Loading aircraft" aria-valuemin="0" aria-valuemax="100"><div id="loading-fill" class="loading-fill"></div></div></div>
     </section>
-    <section id="main-menu" class="overlay hidden"><div class="menu-card title-card"><p class="eyebrow">Choose your side</p><h1>POLICE<br><span>PURSUIT</span></h1><p class="intro">Escape the patrol or take the wheel and stop the runners.</p><div class="mode-picker"><button id="mode-escape" class="mode-choice active" type="button"><b>ESCAPE</b><small>Outrun the police</small></button><button id="mode-police" class="mode-choice" type="button"><b>POLICE</b><small>Stop five vehicles</small></button></div><div class="menu-wallet">◆ <b id="menu-wallet">0</b> credits</div><p id="daily-challenge-progress" class="daily-challenge">DAILY CHALLENGE · DRIVE 2,000 M IN ONE RUN</p><p class="daily-challenge">ACHIEVEMENTS · <span id="achievement-count">0</span> UNLOCKED</p><button id="menu-play" class="primary-button">Start chase <span>↗</span></button><div class="menu-grid"><button id="menu-garage" class="secondary-button">Garage</button><button id="menu-settings" class="secondary-button">Settings</button></div><p class="mobile-note">A/D steer · W/S throttle · Space drift · Shift nitro · C camera (1-7) · F in/out of car · E steal · P zoom minimap · rob shops on foot</p></div></section>
+    <section id="main-menu" class="overlay hidden"><div class="menu-card title-card"><p class="eyebrow">Cleared for takeoff</p><h1>OPEN<br><span>SKY</span></h1><p class="intro">Fly the city from the air. Take off from the airport runway, bank over the skyline and put it back down on the numbers — then island-hop the six strips offshore.</p><div class="mode-picker"><button id="mode-escape" class="mode-choice active" type="button"><b>ESCAPE</b><small>Outrun the police</small></button><button id="mode-police" class="mode-choice" type="button"><b>POLICE</b><small>Stop five vehicles</small></button></div><div class="menu-wallet">◆ <b id="menu-wallet">0</b> credits</div><p id="daily-challenge-progress" class="daily-challenge">DAILY CHALLENGE · FLY 2,000 M IN ONE SORTIE</p><p class="daily-challenge">ACHIEVEMENTS · <span id="achievement-count">0</span> UNLOCKED</p><p class="daily-challenge">ISLANDS · <span id="menu-islands">0/6</span> VISITED</p><button id="menu-play" class="primary-button">Start flight <span>↗</span></button><div class="menu-grid"><button id="menu-garage" class="secondary-button">Garage</button><button id="menu-settings" class="secondary-button">Settings</button></div><p class="mobile-note">W/S throttle · ↑ nose down / ↓ nose up · A/D bank · Q/E rudder · Z/X flaps · G gear · ,/. trim · Space wheel brake · F reset · C camera · P minimap · Esc pause</p></div></section>
     <section id="garage-page" class="overlay hidden"><div class="menu-card page-card"><div class="page-heading"><div><p class="eyebrow">Your collection</p><h2>GARAGE<span>.</span></h2></div><div class="page-wallet">◆ <b id="garage-wallet">0</b></div></div><p class="intro">Buy a car with credits earned on the road, then hit Play.</p><div id="car-list" class="car-list"></div><div class="page-actions"><button class="secondary-button back-menu">Main menu</button><button id="garage-play" class="primary-button">Play <span>↗</span></button></div></div></section>
-    <section id="settings-page" class="overlay hidden"><div class="menu-card settings-card"><p class="eyebrow">Make it your drive</p><h2>SETTINGS<span>.</span></h2><div class="setting-row"><div><b>Automatic acceleration</b><small>Keep the throttle on without holding a key.</small></div><button id="auto-toggle" class="setting-toggle">ON</button></div><div class="setting-row"><div><b>Road traffic</b><small id="road-mode-note">All four lanes travel in your direction.</small></div><button id="road-mode-toggle" class="setting-toggle">ONE WAY</button></div><div class="setting-row"><div><b>Graphics quality</b><small>Lower settings can help the game run faster.</small></div><select id="graphics-quality" class="quality-select" aria-label="Graphics quality"><option value="low">LOW</option><option value="medium">MEDIUM</option><option value="high">HIGH</option><option value="max">MAX</option></select></div><div class="setting-row"><div><b>Night driving</b><small>Day and night now cycle automatically during races.</small></div><button id="night-toggle" class="setting-toggle">DAY</button></div><div class="setting-row"><div><b>Weather</b><small>Cycle clear, rain, fog and snow.</small></div><button id="weather-toggle" class="setting-toggle">CLEAR</button></div><div class="setting-row"><div><b>Locations</b><small>Switch between countryside, desert and mountain scenery.</small></div><button id="location-toggle" class="setting-toggle">COUNTRYSIDE</button></div><div class="setting-row"><div><b>Sound</b><small>Toggle engine and event sounds.</small></div><button id="sound-toggle" class="setting-toggle">ON</button></div><p class="control-note">Keyboard: A/D or ←/→ steer · W/↑ throttle · S/↓ brake · Space drift · Shift nitro · C camera, 1-7 pick a view · P enlarge/shrink the minimap · F enter/exit car, boat or plane · E steal a car · E opens shop doors and robs banks/shops · ↑/↓ climb and descend in a plane · Esc pause</p><button class="secondary-button back-menu">Main menu</button></div></section>
-    <section id="pause-page" class="overlay hidden"><div class="menu-card result-card"><p class="eyebrow">Take a breather</p><h2>PAUSED<span>.</span></h2><button id="resume-button" class="primary-button">Resume driving <span>↗</span></button><button class="secondary-button back-menu">Main menu</button></div></section>
-    <section id="game-over" class="overlay hidden"><div class="menu-card result-card"><p class="eyebrow">That's a wrap</p><h2 id="game-over-title">CHASE OVER<span>.</span></h2><p class="intro">Distance covered</p><div id="final-score" class="result-score">0 <small>METERS</small></div><p id="earned-credits" class="earned-credits">+0 credits</p><button id="retry-button" class="primary-button">Race again <span>↗</span></button><button class="secondary-button back-menu">Main menu</button></div></section>
+    <section id="settings-page" class="overlay hidden"><div class="menu-card settings-card"><p class="eyebrow">Make it your flight</p><h2>SETTINGS<span>.</span></h2><div class="setting-row" style="display:none"><div><b>Automatic acceleration</b><small>Keep the throttle on without holding a key.</small></div><button id="auto-toggle" class="setting-toggle">ON</button></div><div class="setting-row" style="display:none"><div><b>Road traffic</b><small id="road-mode-note">All four lanes travel in your direction.</small></div><button id="road-mode-toggle" class="setting-toggle">ONE WAY</button></div><div class="setting-row"><div><b>Graphics quality</b><small>Lower settings can help the game run faster.</small></div><select id="graphics-quality" class="quality-select" aria-label="Graphics quality"><option value="low">LOW</option><option value="medium">MEDIUM</option><option value="high">HIGH</option><option value="max">MAX</option></select></div><div class="setting-row" style="display:none"><div><b>Locations</b><small>Switch between countryside, desert and mountain scenery.</small></div><button id="location-toggle" class="setting-toggle">COUNTRYSIDE</button></div><div class="setting-row"><div><b>Sound</b><small>Toggle engine and event sounds.</small></div><button id="sound-toggle" class="setting-toggle">ON</button></div><p class="control-note">Keyboard: W/S throttle up/down · ↑ nose down / ↓ nose up · A/D bank left/right · Q/E rudder left/right (crab into a crosswind, hold one in a stall to spin) · Z/X flaps down/up in 10° steps · G gear up/down · , . trim nose up/down · Space wheel brake on the ground · F reset the aircraft to the runway · C camera, 1-7 pick a view · P enlarge/shrink the minimap · Esc pause. Hold W to about 60 kt, then ease back on ↑ to rotate. Clean, the wing stalls near 52 kt; the horn warns you before it does. Approach at about 70 kt with flaps and the gear down.</p><p class="model-credit">Airport model: "Airport" by tnikita (Sketchfab), licensed CC BY 4.0.<br>Aircraft: low-poly jets from the "Plane" collection by Parus (Sketchfab), licensed CC BY 4.0.</p><button class="secondary-button back-menu">Main menu</button></div></section>
+    <section id="pause-page" class="overlay hidden"><div class="menu-card result-card"><p class="eyebrow">Take a breather</p><h2>PAUSED<span>.</span></h2><button id="resume-button" class="primary-button">Resume flight <span>↗</span></button><button class="secondary-button back-menu">Main menu</button></div></section>
+    <section id="game-over" class="overlay hidden"><div class="menu-card result-card"><p class="eyebrow">That's a wrap</p><h2 id="game-over-title">SORTIE OVER<span>.</span></h2><p class="intro">Distance covered</p><div id="final-score" class="result-score">0 <small>METERS</small></div><p id="earned-credits" class="earned-credits">+0 credits</p><button id="retry-button" class="primary-button">Fly again <span>↗</span></button><button class="secondary-button back-menu">Main menu</button></div></section>
+    <section id="phone-layer" class="phone-layer hidden" aria-label="Phone">
+      <div class="phone-device" role="dialog" aria-modal="true" aria-label="City phone">
+        <div class="phone-topbar"><span id="phone-time">9:41</span><span class="phone-sensors" aria-hidden="true"></span><span>◆ <b id="phone-credits">0</b></span></div>
+        <div class="phone-appbar"><button id="phone-back" class="phone-back hidden" type="button" aria-label="Back">‹</button><b id="phone-title">CITY PHONE</b><button id="phone-close" class="phone-close" type="button" aria-label="Close phone">✕</button></div>
+        <p id="phone-notice" class="phone-notice" role="status"></p>
+        <div class="phone-content">
+          <div class="phone-view" data-phone-view="home">
+            <p class="phone-hello">Welcome back, driver.<br><small id="phone-status-label">ON FOOT</small></p>
+            <div class="phone-app-grid">
+              <button class="phone-app" type="button" data-phone-app="jobs"><span class="phone-icon phone-icon-jobs" aria-hidden="true">◆</span><b>Jobs</b><small>Uber · Racing</small></button>
+              <button class="phone-app" type="button" data-phone-app="cars"><span class="phone-icon phone-icon-cars" aria-hidden="true">▮</span><b>Buy Cars</b><small>Showroom</small></button>
+              <button class="phone-app" type="button" data-phone-app="summon"><span class="phone-icon phone-icon-summon" aria-hidden="true">◎</span><b>Bring Car</b><small>Pickup service</small></button>
+              <button class="phone-app" type="button" data-phone-app="settings"><span class="phone-icon phone-icon-settings" aria-hidden="true">⚙</span><b>Settings</b><small>Game options</small></button>
+            </div>
+            <div id="phone-home-job" class="phone-home-job hidden"><small>ACTIVE JOB</small><b id="phone-home-job-title">—</b><span id="phone-home-job-detail">—</span></div>
+          </div>
+          <div class="phone-view hidden" data-phone-view="jobs">
+            <p class="phone-section-title">WORK</p>
+            <div class="phone-card"><div class="phone-card-head"><span class="phone-badge phone-badge-ride">UBER</span><b>Ride hail</b></div><p>Pick up a fare on the nearest road and drive them to the drop-off. Pays by distance.</p><button id="phone-ride-btn" class="phone-action" type="button">ACCEPT RIDE</button></div>
+            <div class="phone-card"><div class="phone-card-head"><span class="phone-badge phone-badge-race">RACE</span><b>Street sprint</b></div><p>Hit three checkpoints before the clock runs out. Finish for a bonus.</p><button id="phone-race-btn" class="phone-action" type="button">START RACE</button></div>
+            <div class="phone-card phone-active"><small>ACTIVE JOB</small><b id="phone-job-title">None</b><span id="phone-job-detail">Take a job to earn credits.</span><button id="phone-job-cancel" class="phone-action ghost" type="button" disabled>CANCEL JOB</button></div>
+          </div>
+          <div class="phone-view hidden" data-phone-view="cars">
+            <p class="phone-section-title">SHOWROOM · ◆ <span id="phone-car-credits">0</span></p>
+            <div id="phone-car-list" class="phone-car-list"></div>
+          </div>
+          <div class="phone-view hidden" data-phone-view="summon">
+            <p class="phone-section-title">PICKUP SERVICE</p>
+            <div class="phone-card"><small>YOUR RIDE</small><b id="phone-summon-car">LEXUS LS 500H</b><span id="phone-summon-note">Stand on the street and your car will drive itself to you.</span></div>
+            <button id="phone-summon-btn" class="phone-action" type="button">BRING MY CAR TO ME</button>
+          </div>
+          <div class="phone-view hidden" data-phone-view="settings">
+            <p class="phone-section-title">SETTINGS</p>
+            <div class="phone-row"><span><b>Sound</b><small>Engine and event audio</small></span><button id="phone-sound" class="phone-toggle" type="button">ON</button></div>
+            <div class="phone-row"><span><b>Automatic throttle</b><small>Accelerate without holding W</small></span><button id="phone-auto" class="phone-toggle" type="button">ON</button></div>
+            <div class="phone-row"><span><b>Graphics</b><small>Lower settings run faster</small></span><select id="phone-quality" class="phone-select" aria-label="Graphics quality"><option value="low">LOW</option><option value="medium">MEDIUM</option><option value="high">HIGH</option><option value="max">MAX</option></select></div>
+          </div>
+        </div>
+        <div class="phone-homebar" aria-hidden="true"></div>
+      </div>
+    </section>
     <div id="touch-controls" aria-label="Touch driving controls"><button class="touch-button" data-control="left" aria-label="Steer left">‹</button><button class="touch-button drift-button" data-control="drift">DRIFT</button><button class="touch-button brake-button" data-control="brake">BRAKE</button><button class="touch-button nitro-button" data-control="nitro">N₂O</button><button class="touch-button" data-control="right" aria-label="Steer right">›</button></div>
+    <div id="flight-touch" aria-label="Touch flight controls"><div class="flight-touch-pad"><button class="touch-button ft-button ft-up" data-control="pitchDown" aria-label="Pitch down">▲</button><button class="touch-button ft-button ft-left" data-control="left" aria-label="Bank left">‹</button><button class="touch-button ft-button ft-down" data-control="pitchUp" aria-label="Pitch up">▼</button><button class="touch-button ft-button ft-right" data-control="right" aria-label="Bank right">›</button></div><div class="flight-touch-config"><button class="touch-button ft-button ft-small" id="ft-flaps" type="button">FLAPS 0</button><button class="touch-button ft-button ft-small" id="ft-gear" type="button">GEAR DN</button><div class="flight-touch-pair"><button class="touch-button ft-button ft-tiny" id="ft-trim-down" type="button">T−</button><button class="touch-button ft-button ft-tiny" id="ft-trim-up" type="button">T+</button></div><div class="flight-touch-pair"><button class="touch-button ft-button ft-tiny" data-control="rudderLeft" type="button">R◄</button><button class="touch-button ft-button ft-tiny" data-control="rudderRight" type="button">R►</button></div></div><div class="flight-touch-throttle"><button class="touch-button ft-button ft-small" data-control="accelerate">THR +</button><button class="touch-button ft-button ft-small" data-control="brake">THR −</button><button class="touch-button ft-button ft-small" data-control="drift">BRAKE</button></div></div>
   </main>
-<script type="module" src="./game.js?v=123"></script>
+<script src="./assets/city-hitboxes.js"></script>
+<script type="module" src="./game.js?v=168"></script>
 </body>
 </html>
