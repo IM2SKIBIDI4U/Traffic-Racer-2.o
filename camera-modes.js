@@ -5,7 +5,7 @@ const modes = [
   { id: 'chase', label: 'CHASE', position: new THREE.Vector3(0, 4.0, -8.2), target: new THREE.Vector3(0, 1.1, 13), fov: 66, thirdPerson: true },
   { id: 'close', label: 'CLOSE', position: new THREE.Vector3(0, 2.35, -5.1), target: new THREE.Vector3(0, 1.0, 11), fov: 71, thirdPerson: true },
   { id: 'hood', label: 'HOOD', position: new THREE.Vector3(0, 1.55, 1.25), target: new THREE.Vector3(0, 1.35, 42), fov: 73 },
-  { id: 'cockpit', label: 'COCKPIT', position: new THREE.Vector3(0, 1.18, 0.35), target: new THREE.Vector3(0, 1.05, 42), fov: 76 },
+  { id: 'cockpit', label: 'COCKPIT', position: new THREE.Vector3(0, 1.16, 0.92), target: new THREE.Vector3(0, 1.05, 42), fov: 76 },
   { id: 'bumper', label: 'BUMPER', position: new THREE.Vector3(0, 0.62, 2.55), target: new THREE.Vector3(0, 0.68, 32), fov: 80 },
   { id: 'cinematic', label: 'CINEMA', position: new THREE.Vector3(7.4, 3.1, -6.0), target: new THREE.Vector3(0, 1.15, 9), fov: 52, thirdPerson: true },
   { id: 'overhead', label: 'OVERHEAD', position: new THREE.Vector3(0, 11, -5), target: new THREE.Vector3(0, 0, 8), fov: 62, thirdPerson: true },
@@ -73,6 +73,10 @@ export function applyCameraMode(camera, vehicle, dt = 0, forwardSign = -1, optio
   const { mode, position, target } = cameraLocalOffsets(vehicle, forwardSign, options);
   const desiredPosition = vehicle.localToWorld(position);
   const desiredTarget = vehicle.localToWorld(target);
+  // Flight uses a slightly lower aim point so the aircraft sits above the
+  // bottom touch strip instead of being hidden behind it on the runway. First-
+  // person views keep their own sight line.
+  if (options.targetDrop && mode.thirdPerson) desiredTarget.y -= options.targetDrop;
   const blend = dt > 0 ? 1 - Math.exp(-8 * dt) : 1;
   camera.position.lerp(desiredPosition, blend);
   camera.fov += (mode.fov - camera.fov) * (dt > 0 ? 1 - Math.exp(-5 * dt) : 1);

@@ -1,0 +1,10 @@
+{
+  "note": "Slots for the supplied GLB models. Put the downloaded .glb files in this folder and name them here; a null slot fetches nothing, so the sculpted in-game models stay in use until a file is listed.",
+  "airport": "airport.glb",
+  "aircraft": {
+    "skyhawk": null,
+    "corsair": null,
+    "meridian": null,
+    "any": null
+  }
+}

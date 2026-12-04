@@ -1,5 +1,6 @@
 @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=DM+Sans:wght@400;500;600;700&display=swap');
-:root{color-scheme:dark;--cyan:#75e4ef;--white:#f6f7f2;--glass:rgba(8,18,26,.68)}*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#07111b;color:var(--white);font-family:'DM Sans',sans-serif}body{display:grid;place-items:center}button{font:inherit;color:inherit}#game-shell{position:relative;width:min(100vw,1500px);height:min(100dvh,950px);overflow:hidden;background:#152a38;isolation:isolate;box-shadow:0 28px 90px #0009}#game-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}#speed-lines{position:absolute;inset:0;pointer-events:none;opacity:0;background:repeating-linear-gradient(104deg,transparent 0 9%,#d7f4ff1b 9.1% 9.2%,transparent 9.3% 18%);mask-image:linear-gradient(transparent 8%,#000 60%,transparent 98%);transition:opacity .25s}#hud{position:absolute;inset:0;pointer-events:none}.hud-top{position:absolute;inset:0 0 auto;padding:23px 28px;display:grid;grid-template-columns:1fr auto 1fr;align-items:start}.glass{background:var(--glass);border:1px solid #d5f3ff2a;box-shadow:0 8px 26px #0002;backdrop-filter:blur(12px)}.stat{display:flex;flex-direction:column;gap:2px;width:max-content;min-width:120px;padding:10px 15px;border-radius:12px}.speed-stat{justify-self:end;text-align:right}.caption,.nitro-heading{font-size:10px;font-weight:700;letter-spacing:.2em;color:#bed0d5;text-transform:uppercase}.stat strong{font-family:'Barlow Condensed',sans-serif;font-size:30px;line-height:1;font-weight:700}.stat small{font:600 10px 'DM Sans',sans-serif;color:#c3d2d5;margin-left:5px}.brand{display:flex;align-items:center;gap:9px;font:700 10px/1.05 'Barlow Condensed',sans-serif;letter-spacing:.2em}.brand b{color:var(--cyan);font-size:14px}.brand-mark{display:grid;place-items:center;width:34px;height:34px;border:1px solid #75e4ef9c;border-radius:50%;font:800 12px 'Barlow Condensed',sans-serif;color:var(--cyan)}.hud-bottom{position:absolute;left:26px;right:26px;bottom:22px;display:flex;justify-content:space-between;align-items:end}.nitro-card{width:180px;padding:11px 13px;border-radius:10px}.nitro-heading{display:flex;justify-content:space-between;margin-bottom:8px}.nitro-heading span:first-child{color:#fff}.nitro-heading span:last-child{color:var(--cyan)}.meter{height:5px;border-radius:5px;background:#ffffff25;overflow:hidden}.meter div{height:100%;width:100%;background:linear-gradient(90deg,#56c8ff,#9effe1);box-shadow:0 0 12px #61ddff;transition:width .1s}.hud-actions{display:flex;gap:8px;align-items:center;pointer-events:auto}.wallet,.page-wallet,.menu-wallet{padding:9px 12px;border-radius:24px;color:var(--cyan);font-size:12px}.wallet b,.page-wallet b,.menu-wallet b{color:#fff}.icon-button{width:40px;height:40px;border-radius:50%;font-size:18px;cursor:pointer;color:var(--cyan)}.overlay{position:absolute;inset:0;z-index:3;display:grid;place-items:center;padding:22px;background:linear-gradient(90deg,#07111bd9,#07111b6b 65%,#07111b45);backdrop-filter:blur(4px)}.overlay.hidden{display:none}.menu-card{width:min(510px,100%);padding:clamp(24px,5vw,48px);border:1px solid #d5f3ff26;border-radius:20px;background:linear-gradient(145deg,#10212cf2,#09131def);box-shadow:0 24px 90px #0007}.title-card{width:min(470px,100%)}.eyebrow{margin:0 0 13px;color:var(--cyan);font-size:10px;font-weight:700;letter-spacing:.26em;text-transform:uppercase}h1,h2{margin:0;font:900 clamp(58px,10vw,90px)/.8 'Barlow Condensed',sans-serif;letter-spacing:-.02em}h1 span,h2 span{color:var(--cyan)}h2{font-size:clamp(48px,8vw,68px)}.intro{max-width:360px;margin:18px 0;color:#c4d2d6;font-size:14px;line-height:1.7}.menu-wallet{width:max-content;margin:17px 0 14px;background:#ffffff0b}.primary-button,.secondary-button{display:flex;justify-content:space-between;align-items:center;width:100%;padding:14px 18px;border:0;border-radius:8px;background:var(--cyan);color:#08202a;font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;cursor:pointer;transition:filter .15s,transform .15s}.primary-button:hover,.secondary-button:hover{filter:brightness(1.08);transform:translateY(-1px)}.primary-button span{font-size:18px}.secondary-button{justify-content:center;background:#ffffff0b;border:1px solid #d5f3ff35;color:#e3f2f3}.menu-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:9px}.mobile-note{margin:14px 0 0;color:#91a5ab;font-size:10px;line-height:1.5;text-align:center}.page-card{width:min(660px,100%);max-height:90dvh;overflow:auto;padding:clamp(20px,4vw,34px)}.page-heading{display:flex;justify-content:space-between;align-items:center}.page-heading h2{font-size:clamp(46px,8vw,66px)}.page-wallet{background:#ffffff0b}.car-list{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:14px 0}.car-card{padding:11px;border:1px solid #d5f3ff22;border-radius:10px;background:#ffffff06;cursor:pointer;text-align:left}.car-card.selected{border-color:var(--cyan);background:#75e4ef12}.car-swatch{height:30px;margin-bottom:8px;border-radius:6px;background:linear-gradient(135deg,var(--car-color),#111820);position:relative}.car-swatch:after{content:'';position:absolute;left:15%;right:15%;top:10px;height:10px;border-radius:50%;background:#d9eef299;filter:blur(2px)}.car-name{display:block;font:800 15px 'Barlow Condensed',sans-serif;letter-spacing:.05em}.car-cost{display:block;margin-top:4px;color:#aabdc1;font-size:10px}.car-cost.owned{color:#a7eda9}.page-actions{display:grid;grid-template-columns:.75fr 1.25fr;gap:9px}.page-actions button{margin:0}.settings-card{width:min(540px,100%)}.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 0;border-bottom:1px solid #d5f3ff1c}.setting-row>div{display:grid;gap:4px}.setting-row b{font-size:13px}.setting-row small{color:#91a5ab;font-size:10px}.setting-toggle{min-width:83px;padding:9px 12px;border:1px solid #d5f3ff35;border-radius:22px;background:#ffffff0b;color:#ccd8dc;font-size:10px;font-weight:800;letter-spacing:.08em;cursor:pointer}.setting-toggle.active{background:var(--cyan);color:#08202a;border-color:var(--cyan)}.control-note{margin:16px 0;color:#91a5ab;font-size:10px;line-height:1.6}.result-card{text-align:center}.result-card .intro{margin:17px auto 4px}.result-score{margin:8px 0 5px;font:800 52px 'Barlow Condensed',sans-serif;color:var(--cyan)}.result-score small{font:700 10px 'DM Sans',sans-serif;letter-spacing:.2em;color:#bacbd0}.earned-credits{color:#b9f4b7;font-size:12px;font-weight:700}#near-miss{position:absolute;top:34%;left:50%;transform:translate(-50%,-50%) scale(.8);padding:12px 19px;border:1px solid #8ef7d580;border-radius:9px;background:#071a1ad9;color:#b9fff0;font:900 20px 'Barlow Condensed',sans-serif;letter-spacing:.11em;opacity:0;transition:opacity .16s,transform .16s}#near-miss.show{opacity:1;transform:translate(-50%,-50%) scale(1)}#near-miss b{color:#fff}#crash-flash{position:absolute;inset:0;opacity:0;background:#fff;pointer-events:none;mix-blend-mode:screen}#touch-controls{position:absolute;z-index:2;left:0;right:0;bottom:14px;display:none;align-items:center;justify-content:space-between;padding:0 12px;pointer-events:none}.touch-button{pointer-events:auto;display:grid;place-items:center;width:52px;height:52px;border:1px solid #d5f3ff55;border-radius:50%;background:#07141db8;color:#f5ffff;font:500 27px 'Barlow Condensed',sans-serif;touch-action:none;user-select:none}.touch-button.active{background:var(--cyan);color:#061a21}.drift-button,.nitro-button,.brake-button{width:47px;height:47px;font:800 8px 'DM Sans',sans-serif;letter-spacing:.04em}.nitro-button{color:var(--cyan);border-color:#75e4ef88}.brake-button{color:#ffb19b;border-color:#ffb19b77}@media(max-width:680px){#game-shell{width:100vw;height:100dvh}.hud-top{padding:12px 9px}.stat{min-width:78px;padding:8px}.stat strong{font-size:24px}.brand{font-size:8px}.brand-mark{width:28px;height:28px}.hud-bottom{left:8px;right:8px;bottom:10px}.nitro-card{width:105px;padding:8px}.hud-actions{gap:4px}.wallet{padding:7px 8px;font-size:10px}.icon-button{width:33px;height:33px;font-size:15px}.menu-card{padding:24px 18px}.intro{font-size:13px}.mobile-note{font-size:9px}#touch-controls{display:flex}.page-card{padding:19px 13px}.car-list{grid-template-columns:repeat(2,1fr);gap:7px}.car-card{padding:9px}.page-heading h2{font-size:48px}.overlay{background:#07111bbd}.result-card{padding:30px 22px}}
+:root{color-scheme:dark;--cyan:#75e4ef;--white:#f6f7f2;--glass:rgba(8,18,26,.68)}*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#07111b;color:var(--white);font-family:'DM Sans',sans-serif}body{display:grid;place-items:center}button{font:inherit;color:inherit}#game-shell{position:relative;width:min(100vw,1500px);height:min(100dvh,950px);overflow:hidden;background:#152a38;isolation:isolate;box-shadow:0 28px 90px #0009}#game-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}#speed-lines{position:absolute;inset:0;pointer-events:none;opacity:0;background:repeating-linear-gradient(104deg,transparent 0 9%,#d7f4ff1b 9.1% 9.2%,transparent 9.3% 18%);mask-image:linear-gradient(transparent 8%,#000 60%,transparent 98%);transition:opacity .25s}
+#cloud-haze{position:absolute;inset:0;z-index:1;pointer-events:none;opacity:0;background:radial-gradient(ellipse at 50% 42%,#fbfdff 0%,#eef5fa 48%,#dce9f1 78%,#cfdfe8 100%);mix-blend-mode:screen;transition:opacity .12s linear}#hud{position:absolute;inset:0;pointer-events:none}.hud-top{position:absolute;inset:0 0 auto;padding:23px 28px;display:grid;grid-template-columns:1fr auto 1fr;align-items:start}.glass{background:var(--glass);border:1px solid #d5f3ff2a;box-shadow:0 8px 26px #0002;backdrop-filter:blur(12px)}.stat{display:flex;flex-direction:column;gap:2px;width:max-content;min-width:120px;padding:10px 15px;border-radius:12px}.speed-stat{justify-self:end;text-align:right}.caption,.nitro-heading{font-size:10px;font-weight:700;letter-spacing:.2em;color:#bed0d5;text-transform:uppercase}.stat strong{font-family:'Barlow Condensed',sans-serif;font-size:30px;line-height:1;font-weight:700}.stat small{font:600 10px 'DM Sans',sans-serif;color:#c3d2d5;margin-left:5px}.brand{display:flex;align-items:center;gap:9px;font:700 10px/1.05 'Barlow Condensed',sans-serif;letter-spacing:.2em}.brand b{color:var(--cyan);font-size:14px}.brand-mark{display:grid;place-items:center;width:34px;height:34px;border:1px solid #75e4ef9c;border-radius:50%;font:800 12px 'Barlow Condensed',sans-serif;color:var(--cyan)}.hud-bottom{position:absolute;left:26px;right:26px;bottom:22px;display:flex;justify-content:space-between;align-items:end}.nitro-card{width:180px;padding:11px 13px;border-radius:10px}.nitro-heading{display:flex;justify-content:space-between;margin-bottom:8px}.nitro-heading span:first-child{color:#fff}.nitro-heading span:last-child{color:var(--cyan)}.meter{height:5px;border-radius:5px;background:#ffffff25;overflow:hidden}.meter div{height:100%;width:100%;background:linear-gradient(90deg,#56c8ff,#9effe1);box-shadow:0 0 12px #61ddff;transition:width .1s}.hud-actions{display:flex;gap:8px;align-items:center;pointer-events:auto}.wallet,.page-wallet,.menu-wallet{padding:9px 12px;border-radius:24px;color:var(--cyan);font-size:12px}.wallet b,.page-wallet b,.menu-wallet b{color:#fff}.icon-button{width:40px;height:40px;border-radius:50%;font-size:18px;cursor:pointer;color:var(--cyan)}.overlay{position:absolute;inset:0;z-index:3;display:grid;place-items:center;padding:22px;background:linear-gradient(90deg,#07111bd9,#07111b6b 65%,#07111b45);backdrop-filter:blur(4px)}.overlay.hidden{display:none}.menu-card{width:min(510px,100%);padding:clamp(24px,5vw,48px);border:1px solid #d5f3ff26;border-radius:20px;background:linear-gradient(145deg,#10212cf2,#09131def);box-shadow:0 24px 90px #0007}.title-card{width:min(470px,100%)}.eyebrow{margin:0 0 13px;color:var(--cyan);font-size:10px;font-weight:700;letter-spacing:.26em;text-transform:uppercase}h1,h2{margin:0;font:900 clamp(58px,10vw,90px)/.8 'Barlow Condensed',sans-serif;letter-spacing:-.02em}h1 span,h2 span{color:var(--cyan)}h2{font-size:clamp(48px,8vw,68px)}.intro{max-width:360px;margin:18px 0;color:#c4d2d6;font-size:14px;line-height:1.7}.menu-wallet{width:max-content;margin:17px 0 14px;background:#ffffff0b}.primary-button,.secondary-button{display:flex;justify-content:space-between;align-items:center;width:100%;padding:14px 18px;border:0;border-radius:8px;background:var(--cyan);color:#08202a;font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;cursor:pointer;transition:filter .15s,transform .15s}.primary-button:hover,.secondary-button:hover{filter:brightness(1.08);transform:translateY(-1px)}.primary-button span{font-size:18px}.secondary-button{justify-content:center;background:#ffffff0b;border:1px solid #d5f3ff35;color:#e3f2f3}.menu-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:9px}.mobile-note{margin:14px 0 0;color:#91a5ab;font-size:10px;line-height:1.5;text-align:center}.page-card{width:min(660px,100%);max-height:90dvh;overflow:auto;padding:clamp(20px,4vw,34px)}.page-heading{display:flex;justify-content:space-between;align-items:center}.page-heading h2{font-size:clamp(46px,8vw,66px)}.page-wallet{background:#ffffff0b}.car-list{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:14px 0}.car-card{padding:11px;border:1px solid #d5f3ff22;border-radius:10px;background:#ffffff06;cursor:pointer;text-align:left}.car-card.selected{border-color:var(--cyan);background:#75e4ef12}.car-swatch{height:30px;margin-bottom:8px;border-radius:6px;background:linear-gradient(135deg,var(--car-color),#111820);position:relative}.car-swatch:after{content:'';position:absolute;left:15%;right:15%;top:10px;height:10px;border-radius:50%;background:#d9eef299;filter:blur(2px)}.car-name{display:block;font:800 15px 'Barlow Condensed',sans-serif;letter-spacing:.05em}.car-cost{display:block;margin-top:4px;color:#aabdc1;font-size:10px}.car-cost.owned{color:#a7eda9}.page-actions{display:grid;grid-template-columns:.75fr 1.25fr;gap:9px}.page-actions button{margin:0}.settings-card{width:min(540px,100%)}.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:15px 0;border-bottom:1px solid #d5f3ff1c}.setting-row>div{display:grid;gap:4px}.setting-row b{font-size:13px}.setting-row small{color:#91a5ab;font-size:10px}.setting-toggle{min-width:83px;padding:9px 12px;border:1px solid #d5f3ff35;border-radius:22px;background:#ffffff0b;color:#ccd8dc;font-size:10px;font-weight:800;letter-spacing:.08em;cursor:pointer}.setting-toggle.active{background:var(--cyan);color:#08202a;border-color:var(--cyan)}.control-note{margin:16px 0;color:#91a5ab;font-size:10px;line-height:1.6}.result-card{text-align:center}.result-card .intro{margin:17px auto 4px}.result-score{margin:8px 0 5px;font:800 52px 'Barlow Condensed',sans-serif;color:var(--cyan)}.result-score small{font:700 10px 'DM Sans',sans-serif;letter-spacing:.2em;color:#bacbd0}.earned-credits{color:#b9f4b7;font-size:12px;font-weight:700}#near-miss{position:absolute;top:34%;left:50%;transform:translate(-50%,-50%) scale(.8);padding:12px 19px;border:1px solid #8ef7d580;border-radius:9px;background:#071a1ad9;color:#b9fff0;font:900 20px 'Barlow Condensed',sans-serif;letter-spacing:.11em;opacity:0;transition:opacity .16s,transform .16s}#near-miss.show{opacity:1;transform:translate(-50%,-50%) scale(1)}#near-miss b{color:#fff}#crash-flash{position:absolute;inset:0;opacity:0;background:#fff;pointer-events:none;mix-blend-mode:screen}#touch-controls{position:absolute;z-index:2;left:0;right:0;bottom:14px;display:none;align-items:center;justify-content:space-between;padding:0 12px;pointer-events:none}.touch-button{pointer-events:auto;display:grid;place-items:center;width:52px;height:52px;border:1px solid #d5f3ff55;border-radius:50%;background:#07141db8;color:#f5ffff;font:500 27px 'Barlow Condensed',sans-serif;touch-action:none;user-select:none}.touch-button.active{background:var(--cyan);color:#061a21}.drift-button,.nitro-button,.brake-button{width:47px;height:47px;font:800 8px 'DM Sans',sans-serif;letter-spacing:.04em}.nitro-button{color:var(--cyan);border-color:#75e4ef88}.brake-button{color:#ffb19b;border-color:#ffb19b77}@media(max-width:680px){#game-shell{width:100vw;height:100dvh}.hud-top{padding:12px 9px}.stat{min-width:78px;padding:8px}.stat strong{font-size:24px}.brand{font-size:8px}.brand-mark{width:28px;height:28px}.hud-bottom{left:8px;right:8px;bottom:10px}.nitro-card{width:105px;padding:8px}.hud-actions{gap:4px}.wallet{padding:7px 8px;font-size:10px}.icon-button{width:33px;height:33px;font-size:15px}.menu-card{padding:24px 18px}.intro{font-size:13px}.mobile-note{font-size:9px}#touch-controls{display:flex}.page-card{padding:19px 13px}.car-list{grid-template-columns:repeat(2,1fr);gap:7px}.car-card{padding:9px}.page-heading h2{font-size:48px}.overlay{background:#07111bbd}.result-card{padding:30px 22px}}
 .loading-card{text-align:center}.loading-card h2{font-size:clamp(38px,7vw,58px)}.loading-spinner{width:34px;height:34px;margin:26px auto 0;border:3px solid #d5f3ff30;border-top-color:var(--cyan);border-radius:50%;animation:loading-spin .8s linear infinite}.loading-card .intro{margin:12px auto}.loading-track{width:min(280px,100%);height:5px;margin:18px auto 0;border-radius:5px;background:#ffffff25;overflow:hidden}.loading-fill{width:8%;height:100%;border-radius:inherit;background:linear-gradient(90deg,#56c8ff,#9effe1);box-shadow:0 0 12px #61ddff;transition:width .15s}@keyframes loading-spin{to{transform:rotate(360deg)}}
 
 .health-heading{display:flex;justify-content:space-between;margin:9px 0 5px;color:#ffb6a4;font-size:9px;font-weight:800;letter-spacing:.13em}.health-heading b{color:#fff}.health-meter div{background:linear-gradient(90deg,#ff684f,#ffd17a);box-shadow:0 0 10px #ff765b}#damage-warning{position:absolute;top:43%;left:50%;transform:translate(-50%,-50%);padding:10px 16px;border:1px solid #ff8e75;border-radius:8px;background:#35140fdd;color:#ffd0c3;font:900 17px 'Barlow Condensed',sans-serif;letter-spacing:.12em;opacity:0;pointer-events:none;transition:opacity .15s}#damage-warning.show{opacity:1}
@@ -11,6 +12,22 @@
 .mode-picker{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:16px 0 13px}.mode-choice{display:grid;gap:5px;padding:13px 12px;border:1px solid #d5f3ff35;border-radius:10px;background:#ffffff08;text-align:left;cursor:pointer;transition:background .16s,border-color .16s}.mode-choice b{font:900 18px 'Barlow Condensed',sans-serif;letter-spacing:.1em}.mode-choice small{color:#9fb2b8;font-size:10px}.mode-choice.active{border-color:var(--cyan);background:#75e4ef18;box-shadow:inset 0 0 0 1px #75e4ef40}.mode-choice.active b{color:var(--cyan)}.chase-status{position:absolute;top:90px;left:50%;transform:translateX(-50%);padding:8px 14px;border:1px solid #75e4ef55;border-radius:8px;background:#07141dcc;color:#d9faff;font:800 11px 'Barlow Condensed',sans-serif;letter-spacing:.12em;white-space:nowrap;pointer-events:none;backdrop-filter:blur(10px)}@media(max-width:680px){.chase-status{top:66px;font-size:9px;padding:6px 9px}.mode-picker{gap:7px}.mode-choice{padding:11px 9px}.mode-choice b{font-size:16px}}
 .health-heading,.health-meter{display:none}
 .settings-card{max-height:90dvh;overflow:auto}.quality-select{min-width:105px;padding:9px 12px;border:1px solid #75e4ef66;border-radius:22px;background:#0d202b;color:#d9fbff;font:800 10px 'DM Sans',sans-serif;letter-spacing:.08em;cursor:pointer}.quality-select:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+
+/* --- navigation chart ------------------------------------------------------ */
+.flight-chart{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:18px;background:radial-gradient(120% 90% at 50% 0%,#0b2231f2,#04101af7 70%);backdrop-filter:blur(10px)}
+.flight-chart.hidden{display:none}
+.chart-card{width:min(920px,96vw);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;padding:clamp(14px,2.4vw,26px);border:1px solid #9bd9ff35;border-radius:18px;background:linear-gradient(160deg,#0b1d2a,#07131d);box-shadow:0 30px 90px #000b}
+.chart-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;margin-bottom:12px}
+.chart-head .eyebrow{margin-bottom:4px}
+.chart-head h2{font-size:clamp(30px,5vw,46px)}
+.chart-close{padding:9px 14px;border:1px solid #9bd9ff55;border-radius:22px;background:#0d2633;color:#bdeaff;font:800 10px 'DM Sans',sans-serif;letter-spacing:.12em;cursor:pointer}
+.chart-close:hover{background:#164052}
+.chart-frame{min-height:0;flex:1;display:grid;place-items:center}
+#chart-canvas{display:block;width:auto;height:auto;max-width:100%;max-height:min(68dvh,calc(100dvh - 190px));border:1px solid #8fd6ff2e;border-radius:12px;background:#06131c;box-shadow:inset 0 0 60px #0008}
+.chart-note{margin:12px 2px 0;color:#8db2c3;font-size:10px;line-height:1.6;letter-spacing:.02em}
+@media(max-width:680px){.flight-chart{padding:4px}.chart-card{width:100%;padding:8px}.chart-head h2{font-size:30px}.chart-close{padding:12px 16px;font-size:10px;min-height:44px;min-width:90px}#chart-canvas{max-height:62dvh}.chart-note{font-size:11px;line-height:1.5}}
+body.paused #flight-chart{display:none!important}
+body.flight-chart-open #flight-hud,body.flight-chart-open #touch-controls,body.flight-chart-open #city-minimap,body.flight-chart-open #city-vehicle-hint{display:none!important}
 
 /* --- phone ---------------------------------------------------------------- */
 .phone-button{font-size:15px}
@@ -101,7 +118,12 @@
 #flight-hud .fh-nav i{font-style:normal;font-size:11px;letter-spacing:1.5px;color:#9fe0b5}
 #flight-hud .fh-nav i.fh-nav-right{color:#ffd166}
 #flight-hud .fh-nav small{font-size:9px;letter-spacing:1.6px;color:#7fa6b8}
-@media(max-width:720px){#flight-hud .fh-status{left:12px;transform:none;top:92px}#flight-hud .fh-nav{bottom:74px;gap:6px;padding:7px 12px}#flight-hud .fh-nav b{font-size:13px}#flight-hud .fh-nav em{font-size:10px}#flight-hud .fh-nav i{font-size:9px}#flight-hud .fh-nav>span,#flight-hud .fh-nav small{display:none}}
+#flight-hud .fh-nav small.fh-nav-wind{color:#a9d9ff}
+#flight-hud .fh-nav small.fh-nav-papi{color:#ffd166;font-variant-numeric:tabular-nums}
+#flight-hud .fh-chart-button{position:absolute;top:calc(24px + min(200px,38vw));right:14px;z-index:42;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 14px;border:1px solid rgba(150,220,255,.45);border-radius:999px;background:rgba(6,14,22,.78);color:#9fe7ff;font:800 9px 'DM Sans',sans-serif;letter-spacing:.14em;cursor:pointer;pointer-events:auto;backdrop-filter:blur(8px)}
+#flight-hud .fh-chart-button:hover{background:rgba(16,40,54,.92)}
+@media(max-width:680px){#flight-hud .fh-chart-button{top:calc(22px + min(200px,38vw));right:10px;min-height:44px;padding:0 12px;font-size:8px}}
+@media(max-width:720px){#flight-hud .fh-status{left:12px;transform:none;top:92px}#flight-hud .fh-nav{bottom:74px;gap:6px;row-gap:2px;padding:7px 12px;flex-wrap:wrap;max-width:calc(100vw - 24px);white-space:normal}#flight-hud .fh-nav b{font-size:13px}#flight-hud .fh-nav em{font-size:10px}#flight-hud .fh-nav i{font-size:9px}#flight-hud .fh-nav>span,#flight-hud .fh-nav small{display:none}#flight-hud .fh-nav small.fh-nav-papi{display:block;flex-basis:100%;font-size:8px;letter-spacing:.7px;color:#ffd166}}
 
 /* Flight mode: on-screen bank/pitch/throttle controls, GDevelop style. */
 #flight-touch{position:absolute;left:0;right:0;bottom:10px;z-index:2;display:none;justify-content:space-between;align-items:flex-end;padding:0 10px;pointer-events:none}
@@ -123,3 +145,160 @@
 /* Mid widths: without the touch pad the clusters sit low, and the centred pill
    lands on the IAS/ALT readout. Anchor it to the left just above them. */
 @media(min-width:721px) and (max-width:960px){#flight-hud .fh-nav{left:12px;bottom:106px;transform:none}body.flight-mode #city-vehicle-hint{bottom:158px!important}}
+
+/* --- Pilot career: contracts, hangar and missions -------------------------- */
+.pilot-menu-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:16px 0 8px}
+.pilot-menu-stats div{padding:8px 10px;border:1px solid #d5f3ff1c;border-radius:9px;background:#ffffff08;text-align:left}
+.pilot-menu-stats small{display:block;color:#8fb8c9;font-size:8px;font-weight:700;letter-spacing:.16em}
+.pilot-menu-stats b{display:block;margin-top:2px;font:800 20px 'Barlow Condensed',sans-serif;color:#eaf7ff;line-height:1}
+.menu-contract{margin:10px 0 12px;padding:11px 13px;border:1px solid #75e4ef40;border-left:3px solid var(--cyan);border-radius:10px;background:linear-gradient(90deg,#75e4ef12,#ffffff04)}
+.menu-contract small{display:block;color:#8fb8c9;font-size:8px;font-weight:700;letter-spacing:.18em}
+.menu-contract b{display:block;margin-top:3px;font:800 16px 'Barlow Condensed',sans-serif;letter-spacing:.05em;color:#fff}
+.menu-contract span{display:block;margin-top:2px;color:#8be0ff;font-size:10px;letter-spacing:.08em}
+.hangar-card{width:min(720px,100%)}
+.hangar-stats{margin-top:0}
+.hangar-subtitle{margin:18px 0 8px;color:var(--cyan);font:800 13px 'Barlow Condensed',sans-serif;letter-spacing:.2em}
+.plane-list{display:grid;gap:8px}
+.plane-card{display:grid;grid-template-columns:52px 1fr auto;gap:12px;align-items:center;padding:10px 12px;border:1px solid #d5f3ff22;border-radius:10px;background:#ffffff06;text-align:left;cursor:pointer;color:inherit}
+.plane-card.selected{border-color:var(--cyan);background:#75e4ef12}
+.plane-card.locked{opacity:.92}
+.plane-swatch{width:52px;height:32px;border-radius:7px;background:linear-gradient(135deg,var(--plane-color),#0d151c);position:relative;overflow:hidden}
+.plane-swatch:after{content:'';position:absolute;left:8px;right:8px;top:14px;height:3px;background:var(--plane-accent);border-radius:2px}
+.plane-name{display:block;font:800 17px 'Barlow Condensed',sans-serif;letter-spacing:.04em}
+.plane-tag{display:block;margin-top:2px;color:#91a5ab;font-size:9px;letter-spacing:.06em}
+.plane-action{font:800 10px 'DM Sans',sans-serif;letter-spacing:.06em;color:#8be0ff;white-space:nowrap}
+.plane-card.selected .plane-action{color:#9fe0b5}
+.upgrade-list{display:grid;gap:8px}
+.plane-upgrade{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border:1px solid #d5f3ff1c;border-radius:10px;background:#ffffff05}
+.plane-upgrade-info b{display:block;font:800 15px 'Barlow Condensed',sans-serif;letter-spacing:.08em}
+.plane-upgrade-info small{display:block;margin-top:2px;color:#91a5ab;font-size:9px;line-height:1.4}
+.plane-upgrade .pips{display:flex;gap:3px;margin-top:5px}
+.plane-upgrade .pips i{width:14px;height:4px;border-radius:2px;background:#ffffff24}
+.plane-upgrade .pips i.on{background:var(--cyan);box-shadow:0 0 8px #75e4ef88}
+.plane-upgrade button{min-width:132px;padding:10px 12px;border:1px solid #75e4ef55;border-radius:8px;background:#75e4ef12;color:#dffbff;font:800 9px 'DM Sans',sans-serif;letter-spacing:.06em;cursor:pointer}
+.plane-upgrade button:disabled{opacity:.45;cursor:default}
+#flight-hud .fh-contract{position:absolute;top:54px;left:50%;transform:translateX(-50%);width:min(360px,calc(100vw - 130px));padding:9px 14px 8px;border:1px solid rgba(120,240,255,.32);border-radius:12px;background:linear-gradient(180deg,rgba(6,20,28,.88),rgba(6,14,22,.74));box-shadow:0 12px 34px #0005;backdrop-filter:blur(8px)}
+#flight-hud .fh-contract.hidden{display:none}
+#flight-hud .fh-contract-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+#flight-hud .fh-contract-top small{font-size:8px;letter-spacing:1.8px;color:#8fb8c9;white-space:nowrap}
+#flight-hud .fh-contract-route{font-size:20px;line-height:1;letter-spacing:1.2px;color:#fff;text-align:center;margin-top:3px}
+#flight-hud .fh-contract-reward{font-size:12px;letter-spacing:1px;color:#ffd166;white-space:nowrap}
+#flight-hud .fh-contract-next{display:flex;align-items:baseline;justify-content:center;gap:6px;margin-top:5px;font-size:9px;letter-spacing:1.2px;color:#9fc4d4;white-space:nowrap}
+#flight-hud .fh-contract-next b{font-size:11px;color:#eaf7ff;font-variant-numeric:tabular-nums}
+#flight-hud .fh-contract-next i{font-style:normal;color:#8be0ff}
+#flight-hud .fh-assist-badge{font-size:8px;letter-spacing:1.4px;color:#9fe0b5;border:1px solid #9fe0b555;border-radius:999px;padding:2px 6px}
+#flight-hud .fh-assist-badge.off{color:#8a9ba1;border-color:#8a9ba144}
+#flight-hud .fh-boost{display:flex;flex-direction:column;gap:3px;margin-top:2px}
+#flight-hud .fh-boost span{display:flex;justify-content:space-between;font-size:8px;letter-spacing:1.4px;color:#8fb8c9}
+#flight-hud .fh-boost .fh-throttle i{background:linear-gradient(90deg,#ffb84d,#ff6a3d)}
+@media(max-width:720px){
+ #flight-hud .fh-contract{top:38px;left:8px;transform:none;width:215px;padding:5px 8px 6px;border-radius:9px}
+ #flight-hud .fh-contract-top small{font-size:6px;letter-spacing:1px}
+ #flight-hud .fh-contract-route{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ #flight-hud .fh-contract-reward{font-size:9px}
+ #flight-hud .fh-contract-next{font-size:7px;margin-top:3px;gap:4px}
+ #flight-hud .fh-contract-next b{font-size:8px}
+ #flight-hud .fh-boost span{font-size:6px}
+ .pilot-menu-stats{margin:12px 0 7px}
+ .plane-card{grid-template-columns:42px 1fr auto;gap:8px;padding:8px 9px}
+ .plane-swatch{width:42px;height:28px}
+ .plane-name{font-size:15px}
+ .plane-action{font-size:8px}
+ .plane-upgrade{flex-direction:column;align-items:flex-start;gap:7px}
+ .plane-upgrade button{width:100%}
+}
+/* Four throttle buttons have to fit under the instrument cluster on phones:
+   lay them out 2x2 so BOOST is not hidden behind the boost bar. */
+@media(max-width:680px){
+ .flight-touch-throttle{grid-template-columns:1fr 1fr}
+ .flight-touch-throttle .ft-button.ft-small{width:54px}
+}
+/* Keep the mobile contract readable without growing into the status pill. */
+@media(max-width:720px){
+ #flight-hud .fh-contract{top:34px;width:230px;padding:6px 9px 7px}
+ #flight-hud .fh-contract-top small{font-size:7px}
+ #flight-hud .fh-contract-route{font-size:14px;margin-top:2px}
+ #flight-hud .fh-contract-reward{font-size:10px}
+ #flight-hud .fh-contract-next{font-size:8px;margin-top:3px}
+ #flight-hud .fh-contract-next b{font-size:9px}
+}
+/* Pause sits above the game, so every live instrument goes away while it shows. */
+body.paused #flight-hud,
+body.paused #city-vehicle-hint,
+body.paused #flight-touch,
+body.paused #hud,
+body.paused #touch-controls,
+body.paused #near-miss,
+body.paused #damage-warning,
+body.paused #achievement-toast,
+body.paused #city-minimap{display:none!important}
+/* Phone contract cards sit above the status pill. */
+@media(max-width:720px){
+ #flight-hud .fh-status{top:102px}
+ #flight-hud .fh-config{top:142px}
+}
+/* Dispatcher missions: the quick three-job loop beside the paid contracts. */
+.menu-grid{grid-template-columns:repeat(3,1fr)}
+.menu-grid .secondary-button{padding:12px 10px;font-size:11px}
+.missions-card .intro{margin:12px 0 4px}
+.mission-list{display:grid;gap:8px;margin:14px 0}
+.mission-card{display:grid;grid-template-columns:42px 1fr auto;gap:10px;align-items:center;padding:11px 12px;border:1px solid #d5f3ff1f;border-radius:10px;background:#ffffff07}
+.mission-icon{display:grid;place-items:center;width:38px;height:32px;border:1px solid #75e4ef55;border-radius:7px;background:#75e4ef12;color:var(--cyan);font:800 9px 'DM Sans',sans-serif;letter-spacing:.08em}
+.mission-copy{display:grid;gap:3px;min-width:0}
+.mission-copy b{font:800 13px 'Barlow Condensed',sans-serif;letter-spacing:.06em;color:#eaf7ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mission-copy small{font-size:9px;color:#8fb8c9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mission-bar{height:4px;margin-top:2px;border-radius:3px;background:#ffffff1f;overflow:hidden}
+.mission-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#56c8ff,#9effe1);box-shadow:0 0 8px #61ddff88}
+.mission-reward{color:#ffd166;font:800 11px 'Barlow Condensed',sans-serif;letter-spacing:.04em;white-space:nowrap}
+@media(max-width:480px){
+ .mission-card{grid-template-columns:36px 1fr auto;gap:8px;padding:9px}
+ .mission-icon{width:33px;height:28px;font-size:8px}
+ .mission-copy b{font-size:12px}
+}
+/* Contract colour codes, matching the Roblox job-board icons. */
+#flight-hud .fh-contract[data-tone="gold"]{border-color:#ffd16677}
+#flight-hud .fh-contract[data-tone="gold"] .fh-contract-reward{color:#ffd166}
+#flight-hud .fh-contract[data-tone="red"]{border-color:#ff8a6b77}
+#flight-hud .fh-contract[data-tone="red"] .fh-contract-reward{color:#ff9a7a}
+#flight-hud .fh-contract[data-tone="cargo"]{border-color:#d7c48a66}
+#flight-hud .fh-contract[data-tone="cargo"] .fh-contract-reward{color:#e6d59c}
+#flight-hud .fh-contract[data-tone="done"]{border-color:#7ef0bd88}
+/* Mission rewards need their own toast: the touchdown card owns the lower hint. */
+#mission-toast{position:absolute;top:31%;left:50%;transform:translateX(-50%);z-index:60;max-width:min(340px,78vw);padding:10px 15px;border:1px solid #ffd16666;border-radius:8px;background:#1a1605ee;color:#ffe6a3;font:900 12px 'Barlow Condensed',sans-serif;letter-spacing:.08em;line-height:1.3;text-align:center;opacity:0;pointer-events:none;transition:opacity .2s}
+#mission-toast.show{opacity:1}
+body.paused #mission-toast{display:none!important}
+@media(max-width:720px){#mission-toast{top:29%;max-width:84vw;font-size:10px;padding:8px 12px}}
+/* Rewards live outside #hud because flight mode hides that whole container. */
+#toast-layer{position:fixed;inset:0;z-index:65;pointer-events:none}
+/* On a short landscape phone the minimap and right cluster occupy the upper half. */
+@media(max-height:560px){
+  #mission-toast{top:auto;bottom:70px;max-width:min(300px,50vw);font-size:9px;padding:7px 10px}
+}
+
+/* ---- scrollable menus ----------------------------------------------------
+   The pilot career menu is taller than a laptop or a phone screen used to be
+   able to show, and the overlay clipped the card. The overlay scrolls now, and
+   the card's auto block margins centre it only while it fits: once it is taller
+   than the viewport those margins collapse to zero, so the top of the card
+   (the title and Start flight) is never cut off. */
+.overlay{
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:flex-start;
+  overflow-x:hidden;
+  overflow-y:auto;
+  padding:max(18px,env(safe-area-inset-top)) 18px max(18px,env(safe-area-inset-bottom));
+  scrollbar-width:thin;
+  scrollbar-color:#75e4ef66 transparent;
+  overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch;
+}
+.overlay>.menu-card{flex:0 0 auto;margin:auto 0;max-height:none}
+.overlay>.page-card{max-height:none;overflow:visible}
+.overlay::-webkit-scrollbar{width:8px}
+.overlay::-webkit-scrollbar-thumb{background:#75e4ef55;border-radius:4px}
+.overlay::-webkit-scrollbar-track{background:transparent}
+@media(max-width:680px){
+  .overlay{padding:max(12px,env(safe-area-inset-top)) 10px max(12px,env(safe-area-inset-bottom))}
+}

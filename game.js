@@ -1,9 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js';
+import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.
@@ -95,6 +94,77 @@ sun.shadow.camera.bottom = -22;
 scene.add(sun);
 scene.add(sun.target);
 
+// --- sky ---------------------------------------------------------------------
+// A flat background colour reads as a wall from the air, so the sky is a real
+// dome: a zenith-to-horizon gradient with a soft sun disc and a haze band that
+// the fog colour matches. It is drawn first with depth testing off, so it can
+// sit inside the short driving-mode far plane without clipping the world.
+const skyUniforms = {
+  uTop: { value: new THREE.Color(0x2f6fae) },
+  uHorizon: { value: new THREE.Color(0xb9d4e1) },
+  uBottom: { value: new THREE.Color(0x7f9dab) },
+  uSunDir: { value: new THREE.Vector3(-18, 30, 14).normalize() },
+  uSunColor: { value: new THREE.Color(0xfff1d6) },
+  uSunPower: { value: 1.0 }
+};
+const skyDome = new THREE.Mesh(
+  new THREE.SphereGeometry(140, 32, 20),
+  new THREE.ShaderMaterial({
+    uniforms: skyUniforms,
+    side: THREE.BackSide,
+    depthWrite: false,
+    depthTest: false,
+    fog: false,
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_Position = clip.xyww;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uTop;
+      uniform vec3 uHorizon;
+      uniform vec3 uBottom;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform float uSunPower;
+      void main() {
+        vec3 d = normalize(vDir);
+        float h = d.y;
+        vec3 col;
+        if (h >= 0.0) col = mix(uHorizon, uTop, pow(clamp(h, 0.0, 1.0), 0.48));
+        else col = mix(uHorizon, uBottom, pow(clamp(-h, 0.0, 1.0), 0.55));
+        float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+        float disc = smoothstep(0.99972, 0.99992, sunDot);
+        float glow = pow(sunDot, 16.0) * 0.28 + pow(sunDot, 90.0) * 0.35;
+        col += uSunColor * (disc * 1.7 + glow) * uSunPower;
+        // Haze thickens toward the horizon, the way humid sea air does.
+        col = mix(col, uHorizon * 1.02, exp(-abs(h) * 6.5) * 0.24);
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `
+  })
+);
+skyDome.name = 'sky_dome';
+skyDome.frustumCulled = false;
+skyDome.renderOrder = -1000;
+skyDome.visible = true;
+scene.add(skyDome);
+function applySkyTheme(skyColor) {
+  const horizon = new THREE.Color(skyColor).offsetHSL(0, -0.04, 0.09);
+  const zenith = new THREE.Color(skyColor).offsetHSL(0.015, 0.36, -0.33);
+  const underside = new THREE.Color(skyColor).offsetHSL(0, -0.02, -0.11);
+  skyUniforms.uHorizon.value.copy(horizon);
+  skyUniforms.uTop.value.copy(zenith);
+  skyUniforms.uBottom.value.copy(underside);
+  return horizon;
+}
+
 const clock = new THREE.Clock();
 const roads = [];
 const scenery = [];
@@ -104,7 +174,7 @@ const trafficVehicles = [];
 let activeTrafficVehicles = null;
 const particles = [];
 const lanes = [-6.75, -2.25, 2.25, 6.75];
-const keys = { left: false, right: false, accelerate: false, brake: false, drift: false, nitro: false, pitchUp: false, pitchDown: false, rudderLeft: false, rudderRight: false };
+const keys = { left: false, right: false, accelerate: false, brake: false, drift: false, nitro: false, reverse: false, pitchUp: false, pitchDown: false, rudderLeft: false, rudderRight: false };
 const cars = [
   { id: 'starter', name: 'LEXUS LS 500H', color: 0x1678c8, cost: 0, maxSpeed: 190, acceleration: 25, handling: 8.3, modelStyle: 0 },
   { id: 'rally', name: 'RALLY GT', color: 0xd54b3e, cost: 250, maxSpeed: 205, acceleration: 34, handling: 9.2, modelStyle: 1 },
@@ -232,6 +302,10 @@ let planeGrounded = true;
 // thrust falls as 1/V, and weight, wind, air density and load factor all act on
 // the same three degrees of freedom. Vy, Vs, glide ratio, turn radius, takeoff
 // roll and crosswind drift are therefore emergent, not scripted.
+// The model origin sits at the wheels, but the flight solver measures altitude
+// at the contact point (+0.2 m). Lift the rendered rig just enough that the
+// fuselage, wings and propeller are not swallowed by the runway when parked.
+const FLIGHT_VISUAL_LIFT = 0.62;
 const FLIGHT = {
   mass: 1000,             // kg - four-seat light single
   wingArea: 16.2,         // m^2
@@ -285,8 +359,94 @@ let flightOverspeedHint = 0;
 let flightManualTrimAt = -100;
 let flightHud = null;
 let flightHudFields = {};
-let airportModel = null;
-let aircraftModel = null;
+// DOM writes force layout even when the value has not changed; the flight HUD
+// updates every frame, so only touch a node when its text actually differs.
+const flightHudTextCache = new WeakMap();
+function setFlightHudText(node, value) {
+  if (!node) return;
+  const text = String(value);
+  if (flightHudTextCache.get(node) === text) return;
+  flightHudTextCache.set(node, text);
+  node.textContent = text;
+}
+// --- pilot career ------------------------------------------------------------
+// A pilot-career loop on top of the flight model: point-to-point contracts
+// between the islands, pilot XP/ranks, a hangar with three aircraft and three
+// upgrade tracks. The aerodynamics stay untouched; the career only changes
+// thrust, handling, drag and forgiveness.
+const PILOT_RANKS = ['CADET', 'FIRST OFFICER', 'CAPTAIN', 'SENIOR CAPTAIN', 'CHIEF PILOT', 'ACE'];
+const PILOT_XP_PER_RANK = 600;
+const PLANE_UPGRADE_COSTS = [400, 800, 1400, 2200, 3200];
+// The job board mirrors Airplane Simulator's contract colours: blue passenger
+// bag, yellow celebrity, red politician, yellow cargo and red military cargo.
+// Passenger/VIP work is limited by the aircraft's seats; cargo is not.
+const PILOT_CONTRACT_TYPES = [
+  { id: 'passenger', label: 'PASSENGER RUN', unit: 'PASSENGER', unitPlural: 'PASSENGERS', minSeats: 2, minRank: 1, maxLoad: 3, mult: 1, weight: 4, tone: 'blue' },
+  { id: 'cargo', label: 'CARGO RUN', unit: 'CRATE', unitPlural: 'CRATES', minSeats: 1, minRank: 1, maxLoad: 4, mult: 0.95, weight: 3, tone: 'cargo' },
+  { id: 'celebrity', label: 'CELEBRITY CHARTER', unit: 'VIP', unitPlural: 'VIPS', minSeats: 4, minRank: 2, maxLoad: 4, mult: 1.45, weight: 2, tone: 'gold' },
+  { id: 'military', label: 'MILITARY CARGO', unit: 'CRATE', unitPlural: 'CRATES', minSeats: 1, minRank: 2, maxLoad: 5, mult: 1.3, weight: 1, tone: 'red' },
+  { id: 'government', label: 'GOVERNMENT FLIGHT', unit: 'OFFICIAL', unitPlural: 'OFFICIALS', minSeats: 4, minRank: 3, maxLoad: 4, mult: 1.75, weight: 1, tone: 'red' }
+];
+const PILOT_MISSION_MAX = 3;
+const PILOT_MISSION_SAVE_INTERVAL = 4;
+const PLANES = [
+  { id: 'skyhawk', name: 'SKYHAWK 152', cost: 0, color: 0xf2f4f6, accent: 0xd8412f, thrust: 1, handling: 1, drag: 1, seats: 3, tagline: '3-seat trainer · 160 KT' },
+  { id: 'corsair', name: 'CORSAIR 400', cost: 4500, color: 0x2f6fb0, accent: 0xf2c14e, thrust: 1.18, handling: 1.12, drag: 0.96, seats: 6, tagline: '6-seat sport tourer · 175 KT' },
+  { id: 'meridian', name: 'MERIDIAN JET', cost: 12000, color: 0xe8edf2, accent: 0x35c7d6, thrust: 1.4, handling: 1.25, drag: 0.9, seats: 10, jet: true, tagline: '10-seat twin-engine jet · 200+ KT' }
+];
+let planeUpgradeLevels;
+try {
+  const storedUpgrades = JSON.parse(load('tr-plane-upgrades', '{"engine":0,"wings":0,"airframe":0}'));
+  planeUpgradeLevels = {
+    engine: Math.min(5, Math.max(0, storedUpgrades.engine || 0)),
+    wings: Math.min(5, Math.max(0, storedUpgrades.wings || 0)),
+    airframe: Math.min(5, Math.max(0, storedUpgrades.airframe || 0))
+  };
+} catch { planeUpgradeLevels = { engine: 0, wings: 0, airframe: 0 }; }
+let ownedPlanes;
+try {
+  const storedPlanes = JSON.parse(load('tr-planes-owned', '["skyhawk"]'));
+  ownedPlanes = new Set(Array.isArray(storedPlanes) ? storedPlanes.filter((id) => PLANES.some((plane) => plane.id === id)) : []);
+} catch { ownedPlanes = new Set(); }
+ownedPlanes.add('skyhawk');
+let selectedPlane = load('tr-plane-selected', 'skyhawk');
+if (!ownedPlanes.has(selectedPlane) || !PLANES.some((plane) => plane.id === selectedPlane)) selectedPlane = 'skyhawk';
+let pilotXp = Math.max(0, Number(load('tr-pilot-xp', '0')) || 0);
+let pilotCompleted = Math.max(0, Number(load('tr-pilot-contracts', '0')) || 0);
+let pilotAssist = load('tr-pilot-assist', 'true') !== 'false';
+let pilotContract = null;
+try {
+  const storedContract = JSON.parse(load('tr-pilot-contract', 'null'));
+  if (storedContract && typeof storedContract.destination === 'string') {
+    pilotContract = storedContract;
+    // Older builds stored a hoop course on the contract. This build flies the
+    // leg itself, so drop the gate bookkeeping instead of carrying dead data
+    // through saves and the HUD.
+    delete pilotContract.gates;
+    delete pilotContract.gatesHit;
+    delete pilotContract.gateIndex;
+    delete pilotContract.gateTotal;
+    delete pilotContract.perfect;
+    save('tr-pilot-contract', JSON.stringify(pilotContract));
+  }
+} catch { pilotContract = null; }
+let pilotMissions = [];
+let pilotMissionSaveTimer = 0;
+let pilotMissionSerial = 0;
+try {
+  const storedMissions = JSON.parse(load('tr-pilot-missions', '[]'));
+  if (Array.isArray(storedMissions)) {
+    // A saved "rings" mission from an older build can never be completed now
+    // that the hoop course is gone, so drop it instead of pinning it to the
+    // board forever.
+    pilotMissions = storedMissions.filter((mission) => mission && typeof mission.type === 'string' && mission.type !== 'rings' && Number.isFinite(mission.target) && mission.target > 0);
+    pilotMissionSerial = pilotMissions.reduce((max, mission) => Math.max(max, Number(String(mission.id || '').replace(/\D/g, '')) || 0), 0);
+  }
+} catch { pilotMissions = []; }
+let pilotContractCooldown = 0;
+let pilotBoost = 100;
+let pilotBoostActive = false;
+let pilotGearHintAt = 0;
 let cityPoliceBoats = [];
 let cityEnterableBuildings = [];
 let cityRobbery = null;
@@ -330,8 +490,21 @@ const locationThemes = [
   {name:'MOUNTAIN PASS',sky:0x91aabd,fog:0x91aabd,ground:0x586b68}
 ];
 
-const material = (color, roughness = 0.65, metalness = 0.05, extra = {}) =>
-  new THREE.MeshStandardMaterial({ color, roughness, metalness, ...extra });
+// Car paint, glazing and polished metal need clearcoat or physical specular
+// values, which MeshStandardMaterial rejects (it logs a warning and drops them).
+// Choose the physical material whenever one of those keys is supplied.
+const PHYSICAL_MATERIAL_KEYS = new Set([
+  'clearcoat', 'clearcoatRoughness', 'clearcoatNormalMap', 'clearcoatNormalScale',
+  'iridescence', 'iridescenceIOR', 'iridescenceThicknessRange', 'sheen',
+  'sheenColor', 'sheenRoughness', 'transmission', 'thickness', 'attenuationColor',
+  'attenuationDistance', 'specularIntensity', 'specularColor', 'specularColorMap',
+  'anisotropy', 'anisotropyRotation', 'dispersion', 'ior'
+]);
+const material = (color, roughness = 0.65, metalness = 0.05, extra = {}) => {
+  const physical = Object.keys(extra).some((key) => PHYSICAL_MATERIAL_KEYS.has(key));
+  const Material = physical ? THREE.MeshPhysicalMaterial : THREE.MeshStandardMaterial;
+  return new Material({ color, roughness, metalness, ...extra });
+};
 
 function makeVehicleShadowTexture() {
   const canvas = document.createElement('canvas');
@@ -382,6 +555,236 @@ function makeAsphalt() {
 }
 
 const asphalt = makeAsphalt();
+
+// --- procedural PBR surface library -----------------------------------------
+// Every material below is painted once into a canvas at start-up. Fine-grain
+// colour, roughness and normal maps on the ground, pavement, roofs and glazing
+// buy more realism at 60 fps than another hundred thousand polygons, and they
+// cost no download. A tiny deterministic LCG keeps the noise identical on every
+// load, so screenshots and the baked wall grid never shift.
+const seededRandom = (seed) => {
+  let state = seed >>> 0;
+  return () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 4294967296; };
+};
+function canvasTexture(canvas, { repeat = [1, 1], srgb = true, anisotropy = 4 } = {}) {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeat[0], repeat[1]);
+  texture.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  texture.anisotropy = anisotropy;
+  return texture;
+}
+// Sobel-style height-to-normal conversion for the canvas maps. Wrapping the
+// sample indices keeps the derived normal map tileable.
+function normalMapFromCanvas(source, strength = 1.4, size = 256) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.drawImage(source, 0, 0, size, size);
+  const src = context.getImageData(0, 0, size, size);
+  const out = context.createImageData(size, size);
+  const height = (x, y) => src.data[(((y + size) % size) * size + ((x + size) % size)) * 4] / 255;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (height(x + 1, y) - height(x - 1, y)) * strength;
+      const dy = (height(x, y + 1) - height(x, y - 1)) * strength;
+      const length = Math.hypot(dx, dy, 1);
+      const offset = (y * size + x) * 4;
+      out.data[offset] = (-dx / length * 0.5 + 0.5) * 255;
+      out.data[offset + 1] = (-dy / length * 0.5 + 0.5) * 255;
+      out.data[offset + 2] = (1 / length * 0.5 + 0.5) * 255;
+      out.data[offset + 3] = 255;
+    }
+  }
+  context.putImageData(out, 0, 0);
+  return canvasTexture(canvas, { srgb: false });
+}
+function makeGroundDetailCanvas() {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const rand = seededRandom(17);
+  ctx.fillStyle = '#dedcd6';
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 1500; i++) {
+    const r = 3 + rand() * 22;
+    const tone = 150 + rand() * 85 | 0;
+    ctx.fillStyle = 'rgba(' + tone + ',' + (tone - 2) + ',' + (tone - 8) + ',' + (0.05 + rand() * 0.1).toFixed(3) + ')';
+    ctx.beginPath();
+    ctx.arc(rand() * size, rand() * size, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (let i = 0; i < 14000; i++) {
+    const tone = 105 + rand() * 130 | 0;
+    ctx.fillStyle = 'rgba(' + tone + ',' + tone + ',' + (tone - 6) + ',0.2)';
+    ctx.fillRect(rand() * size, rand() * size, 1.4, 1.4);
+  }
+  return canvas;
+}
+const groundDetailCanvas = makeGroundDetailCanvas();
+const groundDetailTexture = canvasTexture(groundDetailCanvas, { repeat: [1, 1], anisotropy: 8 });
+const groundNormalTexture = normalMapFromCanvas(groundDetailCanvas, 1.1, 256);
+function makeConcreteCanvas() {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const rand = seededRandom(91);
+  ctx.fillStyle = '#9fa4a5';
+  ctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 9000; i++) {
+    const tone = 120 + rand() * 95 | 0;
+    ctx.fillStyle = 'rgba(' + tone + ',' + tone + ',' + (tone - 3) + ',' + (0.08 + rand() * 0.2).toFixed(3) + ')';
+    ctx.fillRect(rand() * size, rand() * size, 1 + rand() * 2.4, 1 + rand() * 2.4);
+  }
+  // Slab joints and old tyre polish, the two things that make an apron read as
+  // poured concrete instead of a grey box.
+  ctx.strokeStyle = 'rgba(58,63,66,.34)';
+  ctx.lineWidth = 2;
+  for (let at = 0; at <= size; at += 128) {
+    ctx.beginPath(); ctx.moveTo(at, 0); ctx.lineTo(at, size); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, at); ctx.lineTo(size, at); ctx.stroke();
+  }
+  for (let i = 0; i < 16; i++) {
+    ctx.strokeStyle = 'rgba(42,44,46,.09)';
+    ctx.lineWidth = 8 + rand() * 22;
+    ctx.beginPath();
+    const y = rand() * size;
+    ctx.moveTo(-20, y); ctx.bezierCurveTo(size * 0.3, y + rand() * 30, size * 0.7, y - rand() * 30, size + 20, y);
+    ctx.stroke();
+  }
+  return canvas;
+}
+const concreteCanvas = makeConcreteCanvas();
+const concreteTexture = canvasTexture(concreteCanvas, { repeat: [1, 1] });
+const concreteNormalTexture = normalMapFromCanvas(concreteCanvas, 0.55, 256);
+function makeFacadeCanvas() {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const rand = seededRandom(43);
+  ctx.fillStyle = '#29323a';
+  ctx.fillRect(0, 0, size, size);
+  const columns = 16, rows = 6;
+  const cw = size / columns, ch = size / rows;
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      const x = column * cw + 3, y = row * ch + 6, w = cw - 6, h = ch - 13;
+      const lit = rand() < 0.16;
+      const top = lit ? 'rgba(255,238,196,.88)' : 'rgba(148,196,214,.62)';
+      const bottom = lit ? 'rgba(214,183,124,.5)' : 'rgba(38,60,72,.85)';
+      const gradient = ctx.createLinearGradient(x, y, x, y + h);
+      gradient.addColorStop(0, top);
+      gradient.addColorStop(1, bottom);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(x, y, w, h);
+      // A narrow sky reflection across the upper pane.
+      ctx.fillStyle = 'rgba(226,244,250,.18)';
+      ctx.fillRect(x, y + 2, w, h * 0.22);
+    }
+    ctx.fillStyle = '#a9b0b4';
+    ctx.fillRect(0, row * ch, size, 5);
+    ctx.fillStyle = 'rgba(20,26,30,.55)';
+    ctx.fillRect(0, row * ch + 5, size, 3);
+  }
+  for (let column = 0; column <= columns; column++) {
+    ctx.fillStyle = '#8b9498';
+    ctx.fillRect(column * cw - 1, 0, 3, size);
+  }
+  return canvas;
+}
+const facadeCanvas = makeFacadeCanvas();
+const facadeTexture = canvasTexture(facadeCanvas, { repeat: [1, 1] });
+function makeMetalRoofCanvas() {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const rand = seededRandom(8);
+  ctx.fillStyle = '#c4c8ca';
+  ctx.fillRect(0, 0, size, size);
+  for (let x = 0; x < size; x += 16) {
+    ctx.fillStyle = 'rgba(255,255,255,.42)';
+    ctx.fillRect(x, 0, 3, size);
+    ctx.fillStyle = 'rgba(64,71,76,.34)';
+    ctx.fillRect(x + 3, 0, 3, size);
+  }
+  for (let i = 0; i < 1600; i++) {
+    ctx.fillStyle = 'rgba(90,98,104,' + (0.03 + rand() * 0.08).toFixed(3) + ')';
+    ctx.fillRect(rand() * size, rand() * size, 1.5, 8 + rand() * 26);
+  }
+  return canvas;
+}
+const metalRoofTexture = canvasTexture(makeMetalRoofCanvas(), { repeat: [1, 1] });
+const asphaltNormalTexture = normalMapFromCanvas(asphalt.image, 1.0, 256);
+function makeWaterNormalCanvas() {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const image = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size * Math.PI * 2, v = y / size * Math.PI * 2;
+      const wave = Math.sin(u * 5 + v * 2) * 0.5 + Math.sin(u * 2 - v * 7) * 0.34
+        + Math.sin((u + v) * 11) * 0.14 + Math.sin(u * 17 - v * 9) * 0.07;
+      const tone = 128 + wave * 46;
+      const offset = (y * size + x) * 4;
+      image.data[offset] = image.data[offset + 1] = image.data[offset + 2] = tone;
+      image.data[offset + 3] = 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+const waterNormalTexture = normalMapFromCanvas(makeWaterNormalCanvas(), 1.6, 256);
+waterNormalTexture.wrapS = waterNormalTexture.wrapT = THREE.RepeatWrapping;
+waterNormalTexture.repeat.set(1, 1);
+// An environment map built from the same dawn sky the dome paints: without it
+// metal, glass and water have nothing to reflect and read as flat plastic.
+function installSkyEnvironment() {
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024; canvas.height = 512;
+    const ctx = canvas.getContext('2d');
+    const sky = ctx.createLinearGradient(0, 0, 0, 512);
+    sky.addColorStop(0, '#2f6fae');
+    sky.addColorStop(0.34, '#7fa8c8');
+    sky.addColorStop(0.5, '#c3dae4');
+    sky.addColorStop(0.56, '#9db6bd');
+    sky.addColorStop(1, '#476a7c');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, 1024, 512);
+    const sun = ctx.createRadialGradient(640, 176, 2, 640, 176, 190);
+    sun.addColorStop(0, 'rgba(255,250,232,1)');
+    sun.addColorStop(0.08, 'rgba(255,241,206,.9)');
+    sun.addColorStop(0.4, 'rgba(255,226,170,.22)');
+    sun.addColorStop(1, 'rgba(255,226,170,0)');
+    ctx.fillStyle = sun; ctx.fillRect(0, 0, 1024, 512);
+    const rand = seededRandom(23);
+    for (let i = 0; i < 26; i++) {
+      const cx = rand() * 1024, cy = 240 + rand() * 90, rw = 40 + rand() * 130, rh = 8 + rand() * 22;
+      const cloud = ctx.createRadialGradient(cx, cy, 1, cx, cy, rw);
+      cloud.addColorStop(0, 'rgba(255,255,252,.42)');
+      cloud.addColorStop(1, 'rgba(255,255,252,0)');
+      ctx.save(); ctx.translate(cx, cy); ctx.scale(1, rh / rw); ctx.translate(-cx, -cy);
+      ctx.fillStyle = cloud; ctx.beginPath(); ctx.arc(cx, cy, rw, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    pmrem.compileEquirectangularShader();
+    scene.environment = pmrem.fromEquirectangular(texture).texture;
+    scene.environmentIntensity = 0.62;
+    texture.dispose();
+    pmrem.dispose();
+  } catch (error) {
+    console.warn('Sky environment map unavailable:', error);
+  }
+}
+installSkyEnvironment();
 const roadMat = new THREE.MeshStandardMaterial({ map: asphalt, roughness: 0.94 });
 const whiteLine = material(0xe4e1d3, 0.82);
 const yellowLine = material(0xf0c94a, 0.8);
@@ -634,12 +1037,180 @@ function createPlayer() {
   player.userData.headlamp = lamp;
 }
 
+// The Drive for Speed city GLB carries a few KHR_materials_pbrSpecularGlossiness
+// materials. three has no built-in support for that extension any more, so it
+// warned about an unknown extension and the meshes fell back to plain grey.
+// Translate diffuse/specular/glossiness into the physical material instead.
+class SpecularGlossinessExtension {
+  constructor(parser) {
+    this.parser = parser;
+    this.name = 'KHR_materials_pbrSpecularGlossiness';
+  }
+  getMaterialType(index) {
+    const definition = this.parser.json.materials?.[index];
+    return definition?.extensions?.[this.name] ? THREE.MeshPhysicalMaterial : null;
+  }
+  extendMaterialParams(index, params) {
+    const definition = this.parser.json.materials?.[index];
+    const extension = definition?.extensions?.[this.name];
+    if (!extension) return Promise.resolve();
+    const pending = [];
+    params.color = new THREE.Color(1, 1, 1);
+    params.opacity = 1;
+    if (Array.isArray(extension.diffuseFactor)) {
+      params.color.fromArray(extension.diffuseFactor);
+      params.opacity = extension.diffuseFactor[3] ?? 1;
+      if (params.opacity < 1) params.transparent = true;
+    }
+    if (extension.diffuseTexture !== undefined) {
+      pending.push(this.parser.assignTexture(params, 'map', extension.diffuseTexture, THREE.SRGBColorSpace));
+    }
+    params.metalness = 0;
+    params.roughness = extension.glossinessFactor !== undefined ? 1 - extension.glossinessFactor : 1;
+    if (Array.isArray(extension.specularFactor)) {
+      params.specularIntensity = 1;
+      params.specularColor = new THREE.Color().fromArray(extension.specularFactor);
+    }
+    return Promise.all(pending);
+  }
+}
 const gltfLoader = new GLTFLoader();
-// CGTrader and 3ds Max exports usually arrive as FBX rather than glTF.
-const fbxLoader = new FBXLoader();
 const dracoLoader = new DRACOLoader();
 dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
 gltfLoader.setDRACOLoader(dracoLoader);
+gltfLoader.register((parser) => new SpecularGlossinessExtension(parser));
+
+// --- supplied model pack -----------------------------------------------------
+// The two Sketchfab packs picked for this game, both CC BY 4.0:
+//   airport  https://sketchfab.com/3d-models/airport-d074ebbb587c4d919707a26e9fb14da9
+//            "Airport" by Ford mondeo (tnikita)
+//   aircraft https://sketchfab.com/vendol21/collections/low-poly-airplanes-06869f5cdcf94bfe938daed3ea7706b8
+//            "Low Poly Airplanes" by chroma3d (vendol21)
+// assets/models/airport.glb is the terminal complex cut out of the supplied
+// airport archive (terminal, both piers, boarding bridges and the tower, with
+// node transforms baked) because the whole 1.6 M-triangle airfield is far too
+// heavy for the browser and its 57 MB exceeds what a static asset may weigh.
+// Other slots stay empty until a .glb is dropped into assets/models/ and named in
+// assets/models/manifest.json; an empty slot fetches nothing, so a missing model
+// can never cost the player a 404 or an invisible aircraft.
+const MODEL_MANIFEST_URL = './assets/models/manifest.json';
+const MODEL_DIRECTORY = './assets/models/';
+const modelPack = { airport: null, aircraft: {}, files: {} };
+
+function loadModelManifest() {
+  return fetch(MODEL_MANIFEST_URL, { cache: 'no-store' })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((manifest) => {
+      if (!manifest) return modelPack;
+      const jobs = [];
+      const add = (file, store, key) => {
+        if (typeof file !== 'string' || !file) return;
+        jobs.push(gltfLoader.loadAsync(MODEL_DIRECTORY + file).then((gltf) => {
+          store[key] = gltf.scene;
+          modelPack.files[key] = file;
+        }).catch((error) => console.warn('Supplied model could not be loaded:', file, error)));
+      };
+      add(manifest.airport, modelPack, 'airport');
+      for (const [planeId, file] of Object.entries(manifest.aircraft || {})) add(file, modelPack.aircraft, planeId);
+      return Promise.all(jobs).then(() => modelPack);
+    })
+    .catch(() => modelPack);
+}
+
+// The extents of the group's own children in the group's space, so a stand-in
+// can be measured wherever it currently sits in the world. The group's own
+// transform and every ancestor's are cancelled, which matters because the
+// supplied model is added as a child and positioned in that same space.
+function groupChildBounds(group) {
+  group.updateWorldMatrix(true, true);
+  const toLocal = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  const bounds = new THREE.Box3();
+  for (const child of group.children) {
+    bounds.union(new THREE.Box3().setFromObject(child).applyMatrix4(toLocal));
+  }
+  return bounds;
+}
+
+// A supplied GLB knows nothing about the game's metres or headings, so fit it
+// into the space its stand-in filled: longest horizontal axis down `axis`, never
+// wider than the stand-in's footprint, centred on it and resting on its ground.
+function fitSuppliedModel(source, bounds, axis, castShadow = true) {
+  if (!source || bounds.isEmpty()) return null;
+  const model = source.clone(true);
+  model.traverse((node) => {
+    if (!node.isMesh) return;
+    node.castShadow = castShadow;
+    node.receiveShadow = true;
+  });
+  let size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
+  if (!size.x || !size.z) return null;
+  if ((axis === 'x') !== (size.x >= size.z)) model.rotation.y = Math.PI / 2;
+  let box = new THREE.Box3().setFromObject(model);
+  size = box.getSize(new THREE.Vector3());
+  const target = bounds.getSize(new THREE.Vector3());
+  const scale = Math.min(target.x / size.x, target.z / size.z);
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  model.scale.setScalar(scale);
+  box = new THREE.Box3().setFromObject(model);
+  const centre = box.getCenter(new THREE.Vector3());
+  const targetCentre = bounds.getCenter(new THREE.Vector3());
+  model.position.set(
+    targetCentre.x - centre.x,
+    bounds.min.y - box.min.y,
+    targetCentre.z - centre.z
+  );
+  return model;
+}
+
+function modelLocalBox(object) {
+  if (!object) return null;
+  const box = new THREE.Box3().setFromObject(object);
+  const parent = object.parent;
+  if (parent) {
+    parent.updateWorldMatrix(true, false);
+    box.applyMatrix4(new THREE.Matrix4().copy(parent.matrixWorld).invert());
+  }
+  return box;
+}
+
+function mountSuppliedAircraftModel(rig, planeId) {
+  if (!rig || rig.userData.suppliedModel) return;
+  const source = modelPack.aircraft[planeId] || modelPack.aircraft.any;
+  if (!source) return;
+  const model = fitSuppliedModel(source, groupChildBounds(rig), 'x');
+  if (!model) return;
+  for (const child of rig.children) child.visible = false;
+  model.name = 'supplied_aircraft';
+  rig.add(model);
+  rig.userData.suppliedModel = model;
+  // The sculpted rotor, gear and flaps are hidden with the rest of the stand-in,
+  // so drop their animation hooks rather than letting them switch parts back on.
+  delete rig.userData.propeller;
+  delete rig.userData.gearParts;
+  delete rig.userData.flapParts;
+  console.info('Aircraft model supplied by the model pack:', modelPack.files[planeId] || modelPack.files.any);
+}
+
+function mountSuppliedAirportModel(airport) {
+  if (!airport || airport.suppliedModel || !modelPack.airport || !airport.terminalCluster) return;
+  // The model joins the terminal cluster's parent, so its footprint has to be
+  // measured in that parent's space rather than in world metres. It is a large
+  // static building on a small shadow map, so it receives shadows only: three
+  // copies of an airport in the shadow pass cost more than the shade is worth.
+  const model = fitSuppliedModel(modelPack.airport, modelLocalBox(airport.terminalCluster), 'z', false);
+  if (!model) return;
+  airport.terminalCluster.visible = false;
+  model.name = 'supplied_airport';
+  airport.detail.add(model);
+  airport.suppliedModel = model;
+  console.info('Airport terminal supplied by the model pack:', modelPack.files.airport);
+}
+
+function mountSuppliedModels() {
+  if (cityPlaneRig) mountSuppliedAircraftModel(cityPlaneRig, selectedPlane);
+  for (const airport of cityIntlAirports) mountSuppliedAirportModel(airport);
+}
+loadModelManifest().then(mountSuppliedModels);
 
 // GitHub Pages serves Git LFS pointers for these GLBs, so the real objects must
 // come from an LFS-aware host. Try each known mirror in turn.
@@ -1913,14 +2484,16 @@ function dailyChallengeText(meters) {
 }
 function refreshWallet() {
 refreshDailyDate();
-for (const id of ['wallet', 'menu-wallet', 'garage-wallet']) {
-$(id).textContent = credits.toLocaleString();
+for (const id of ['wallet', 'menu-wallet', 'hangar-wallet']) {
+const node = $(id);
+if (node) node.textContent = credits.toLocaleString();
 }
 const count=$('achievement-count');
 if(count) count.textContent=String(unlockedAchievements.size);
 const daily=$('daily-challenge-progress');
 if(daily) daily.textContent=dailyChallengeText(dailyProgress);
 updateIslandBadge();
+refreshPilotMenu();
 }
 // The menu is reached through several paths (startup, pause menu, retry), so
 // the island badge rides on the wallet refresh those paths all call.
@@ -1931,6 +2504,7 @@ function updateIslandBadge() {
 }
 function renderGarage() {
 const list = $('car-list');
+if (!list) return;
 list.replaceChildren();
 for (const car of cars) {
 const isOwned = owned.has(car.id);
@@ -2007,6 +2581,9 @@ list.append(link);
 refreshWallet();
 }
 function showPage(id) {
+// Pause must hide the flight instruments, map and touch pad: they sit at a
+// higher z-index than the overlays and would otherwise cover the pause card.
+document.body.classList.toggle('paused', id === 'pause-page');
 document.querySelectorAll('.overlay').forEach((page) => {
   page.classList.add('hidden');
   // Force hidden overlays off even if another rule or stale inline style
@@ -2052,6 +2629,7 @@ button.classList.toggle('active', active);
 button.setAttribute('aria-pressed', String(active));
 };
 set('auto-toggle', autoAccel ? 'ON' : 'OFF', autoAccel);
+set('assist-toggle', pilotAssist ? 'ON' : 'OFF', pilotAssist);
 set('road-mode-toggle', 'ONE WAY', true);
 
 set('sound-toggle', soundEnabled ? 'ON' : 'OFF', soundEnabled);
@@ -2100,6 +2678,7 @@ function updateShadowAnchor() {
   sun.target.updateMatrixWorld();
 }
 function startGame() {
+closeFlightChart();
 refreshDailyDate();
 for (const key of Object.keys(keys)) keys[key] = false;
 if ($('game-over')) $('game-over').style.display = '';
@@ -2324,9 +2903,11 @@ engineGain.gain.setTargetAtTime(running ? (nitroActive ? 0.04 : 0.02) : 0, audio
 // Clear daytime is the only state now; this owns the sky and fog range.
 function resetAtmosphere() {
 const theme=locationThemes[locationIndex] || locationThemes[0];
-const color = new THREE.Color(theme.sky);
-scene.background.copy(color);
-scene.fog.color.copy(color);
+// The dome owns the visible sky; the background and fog take the horizon
+// colour so distant geometry melts into the same haze band.
+const horizon = applySkyTheme(theme.sky);
+scene.background.copy(horizon);
+scene.fog.color.copy(horizon);
 hemi.intensity = 1.45;
 sun.intensity = 2.2;
 sun.color.set(0xffe6c6);
@@ -4391,6 +4972,7 @@ function createOpenCityWorld() {
 
       citySpawnPosition.copy(spawn);
       buildCityRenderTiles(map);
+      queueCityFlightLod();
       cityWorldReady = true;
       cityWorldLoading = false;
       cityMapLoadFinished = true;
@@ -4428,7 +5010,9 @@ function createOpenCityWorld() {
           buildCityIslands();
           buildCityAirport();
           buildCityInternationalAirports();
-          loadAirportModel();
+          createCityClouds();
+          createPapiUnit();
+          updateCityWindsocks();
           createMapDoorwayBuildings();
         } catch (extrasError) {
           console.warn('Extra city vehicles or enterable buildings could not be placed:', extrasError);
@@ -4459,8 +5043,8 @@ function createTrafficProxy(color) {
   const tyre = new THREE.Color(0x0b0f12);
   const parts = [];
   const addPart = (geometry, x, y, z, tint) => {
-    const part = geometry.toNonIndexed();
-    geometry.dispose();
+    const part = geometry.index ? geometry.toNonIndexed() : geometry;
+    if (part !== geometry) geometry.dispose();
     part.translate(x, y, z);
     const count = part.getAttribute('position').count;
     const colors = new Float32Array(count * 3);
@@ -4758,7 +5342,7 @@ let cityMinimapMapBounds = null;
 
 function applyCityMinimapSize() {
   if (!cityMinimap) return;
-  const size = cityMinimapExpanded ? 'min(440px, 66vw)' : 'min(176px, 34vw)';
+  const size = cityMinimapExpanded ? 'min(440px, 66vw)' : 'min(200px, 38vw)';
   cityMinimap.style.width = size;
   cityMinimap.style.height = size;
   cityMinimap.style.zIndex = cityMinimapExpanded ? '41' : '40';
@@ -4845,8 +5429,10 @@ function cityCheckpointPoint(point) {
 }
 function updateCityMinimap(dt) {
   cityMinimapTimer -= dt;
-  if (cityMinimapTimer > 0) return;
-  cityMinimapTimer = 0.09;
+  if (cityMinimapTimer > 0 || document.hidden) return;
+  // The map is a 512 px canvas repaint: 11 Hz is plenty on the road, and from
+  // the air (where the crop is much wider) 7 Hz looks the same and costs less.
+  cityMinimapTimer = flightModeActive ? 0.14 : 0.09;
   if (!cityMinimap) {
     cityMinimap = document.createElement('canvas');
     cityMinimap.id = 'city-minimap';
@@ -4856,19 +5442,33 @@ function updateCityMinimap(dt) {
       position: 'fixed', top: '14px', right: '14px',
       zIndex: '40', borderRadius: '12px',
       border: '2px solid rgba(220,235,245,.72)', background: 'rgba(5,12,20,.88)',
-      boxShadow: '0 5px 22px rgba(0,0,0,.42)', pointerEvents: 'none'
+      boxShadow: '0 5px 22px rgba(0,0,0,.42)', pointerEvents: 'auto', cursor: 'pointer'
     });
+    // On a phone there is no M key: the map itself is the chart button.
+    cityMinimap.title = 'Open the enroute chart';
+    cityMinimap.setAttribute('role', 'button');
+    cityMinimap.setAttribute('aria-label', 'Open the enroute chart');
+    cityMinimap.addEventListener('click', () => { if (flightModeActive) toggleFlightChart(); });
     document.body.appendChild(cityMinimap);
     applyCityMinimapSize();
   }
   const ctx = cityMinimap.getContext('2d');
-  if (!ctx || !player) return;
+  // In the air the aircraft is the moving map's own ship; the car is parked
+  // back at the city and must not drag the crop away from the pilot.
+  const focus = flightModeActive && cityPlaneRig ? cityPlaneRig.position : player?.position;
+  if (!ctx || !focus) return;
+  const compact = window.innerWidth <= 680;
   const size = cityMinimap.width, centre = size / 2;
-  const heading = cityHeading;
+  // In flight the moving map's own-ship arrow must follow the aircraft, not
+  // the car parked back in the city.
+  const heading = flightModeActive ? planeHeading : cityHeading;
   // From the air the islands are the landmarks that matter, so the flight
   // minimap covers a much larger area than the street-level one.
+  // From the air the chain spans a couple of kilometres. At the old 380 m
+  // crop a contract 900 m away sat outside the map, so the destination could
+  // not be seen at all. 950 m shows the next two strips; P doubles that.
   const viewRadius = flightModeActive
-    ? (cityMinimapExpanded ? 760 : 380)
+    ? (cityMinimapExpanded ? 1900 : 950)
     : (cityMinimapExpanded ? 340 : 150);
   const pixelsPerUnit = size / (viewRadius * 2);
   ctx.clearRect(0, 0, size, size);
@@ -4876,8 +5476,8 @@ function updateCityMinimap(dt) {
   ctx.fillRect(0, 0, size, size);
   if (cityMinimapMap && cityMinimapMapBounds) {
     const bounds = cityMinimapMapBounds;
-    const sourceX = player.position.x - viewRadius - bounds.minX;
-    const sourceY = bounds.maxZ - player.position.z - viewRadius;
+    const sourceX = focus.x - viewRadius - bounds.minX;
+    const sourceY = bounds.maxZ - focus.z - viewRadius;
     const sourceSize = viewRadius * 2;
     ctx.drawImage(cityMinimapMap, sourceX, sourceY, sourceSize, sourceSize, 0, 0, size, size);
     // Fade the crop's edges into the HUD frame.
@@ -4888,12 +5488,12 @@ function updateCityMinimap(dt) {
     ctx.fillRect(0, 0, size, size);
   }
   const marker = (wx, wz, color, label) => {
-    const x = centre + (wx - player.position.x) * pixelsPerUnit;
-    const y = centre - (wz - player.position.z) * pixelsPerUnit;
+    const x = centre + (wx - focus.x) * pixelsPerUnit;
+    const y = centre - (wz - focus.z) * pixelsPerUnit;
     if (x < 4 || y < 4 || x > size - 4 || y > size - 4) return;
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(x, y, cityMinimapExpanded ? 6 : 4.4, 0, Math.PI * 2);
+    ctx.arc(x, y, compact ? 8 : (cityMinimapExpanded ? 6 : 4.4), 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,.85)';
     ctx.lineWidth = 1.2;
@@ -4916,8 +5516,8 @@ function updateCityMinimap(dt) {
   // Draw the islands as land, not just dots: at flight zoom the dot alone reads
   // as a random point in an empty sea.
   const mapPoint = (wx, wz) => ({
-    x: centre + (wx - player.position.x) * pixelsPerUnit,
-    y: centre - (wz - player.position.z) * pixelsPerUnit
+    x: centre + (wx - focus.x) * pixelsPerUnit,
+    y: centre - (wz - focus.z) * pixelsPerUnit
   });
   for (const island of cityIslands) {
     const point = mapPoint(island.x, island.z);
@@ -4971,6 +5571,105 @@ function updateCityMinimap(dt) {
     ctx.stroke();
   }
   for (const site of cityLandingSites) marker(site.x, site.z, site.island ? '#7fe3a3' : '#8be0ff', cityMinimapExpanded ? site.name : '');
+  // The active contract is a magenta course line, the way a moving map draws a
+  // direct-to leg, with a diamond at the strip and a label even on the small
+  // crop. When the strip is off-crop the line ends in an edge arrow.
+  if (flightModeActive) {
+    const destination = pilotDestinationSite();
+    if (destination && cityPlaneRig) {
+      const dest = mapPoint(destination.x, destination.z);
+      const dx = dest.x - centre, dy = dest.y - centre;
+      const distancePx = Math.hypot(dx, dy) || 1;
+      const limit = size / 2 - 22;
+      const clamped = distancePx > limit;
+      const ex = clamped ? centre + (dx / distancePx) * limit : dest.x;
+      const ey = clamped ? centre + (dy / distancePx) * limit : dest.y;
+      ctx.save();
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = 'rgba(255,106,205,.72)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(centre, centre);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      ctx.translate(ex, ey);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = '#ff6acd';
+      ctx.fillRect(-6, -6, 12, 12);
+      ctx.strokeStyle = 'rgba(255,255,255,.9)';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(-6, -6, 12, 12);
+      ctx.restore();
+      if (clamped) {
+        ctx.save();
+        ctx.translate(ex, ey);
+        ctx.rotate(Math.atan2(dy, dx));
+        ctx.beginPath();
+        ctx.moveTo(14, 0);
+        ctx.lineTo(4, 6);
+        ctx.lineTo(4, -6);
+        ctx.closePath();
+        ctx.fillStyle = '#ff8ad8';
+        ctx.fill();
+        ctx.restore();
+      }
+      const range = Math.round(Math.hypot(destination.x - cityPlaneRig.position.x, destination.z - cityPlaneRig.position.z));
+      ctx.font = 'bold ' + (compact ? 30 : (cityMinimapExpanded ? 15 : 13)) + 'px Arial';
+      ctx.fillStyle = '#ffc4ec';
+      ctx.textAlign = 'left';
+      const label = destination.name + ' · ' + range + ' M';
+      const labelWidth = ctx.measureText(label).width;
+      // Measure, then fold the label back inside the map frame. A fixed reserve
+      // clipped long names like "SUNSET KEY · 1080 M" on a phone.
+      const labelX = Math.max(8, Math.min(size - 10 - labelWidth, ex + 12));
+      const labelY = Math.min(size - 26, Math.max(20, ey - 10));
+      ctx.fillText(label, labelX, labelY);
+      ctx.textAlign = 'left';
+    }
+  }
+  // Scale bar and observed wind, both read straight off the same numbers the
+  // flight model and the island windsocks use.
+  if (flightModeActive) {
+    const metresPerPixel = 1 / pixelsPerUnit;
+    const raw = 108 * metresPerPixel;
+    const step = raw >= 1000 ? Math.max(1000, Math.round(raw / 1000) * 1000) : Math.max(100, Math.round(raw / 100) * 100);
+    const barPixels = step * pixelsPerUnit;
+    const barY = size - 44;
+    ctx.strokeStyle = 'rgba(220,240,250,.8)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(16, barY);
+    ctx.lineTo(16 + barPixels, barY);
+    ctx.moveTo(16, barY - 4);
+    ctx.lineTo(16, barY + 4);
+    ctx.moveTo(16 + barPixels, barY - 4);
+    ctx.lineTo(16 + barPixels, barY + 4);
+    ctx.stroke();
+    ctx.font = 'bold ' + (compact ? 24 : 12) + 'px Arial';
+    ctx.fillStyle = '#dcecf5';
+    ctx.fillText(step >= 1000 ? (step / 1000).toFixed(0) + ' KM' : step + ' M', 16, barY - 9);
+    const wind = flightWindAt();
+    const fromDegrees = Math.round(((wind.from * 180 / Math.PI) + 360) % 360) % 360;
+    const windKnots = Math.round(Math.hypot(wind.x, wind.z) * 1.944);
+    ctx.font = 'bold ' + (compact ? 24 : 12) + 'px Arial';
+    ctx.fillStyle = '#9fe7ff';
+    ctx.fillText('WIND ' + String(fromDegrees).padStart(3, '0') + '/' + String(windKnots).padStart(2, '0'), 16 + barPixels + (compact ? 30 : 24), barY + 4);
+    ctx.save();
+    ctx.translate(size - 34, size - 58);
+    ctx.rotate(Math.atan2(-wind.z, wind.x));
+    ctx.strokeStyle = '#9fe7ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-12, 0);
+    ctx.lineTo(10, 0);
+    ctx.lineTo(4, -5);
+    ctx.moveTo(10, 0);
+    ctx.lineTo(4, 5);
+    ctx.stroke();
+    ctx.restore();
+  }
   ensureCityCheckpointRoute();
   const route = cityCheckpointRoute;
   if (!flightModeActive && route.length) {
@@ -5049,6 +5748,7 @@ function updateCityMinimap(dt) {
   }
   ctx.save();
   ctx.translate(centre, centre);
+  if (compact) ctx.scale(1.8, 1.8);
   ctx.rotate(heading);
   ctx.fillStyle = '#45d9ff';
   ctx.strokeStyle = '#fff';
@@ -5059,14 +5759,300 @@ function updateCityMinimap(dt) {
   ctx.fill();
   ctx.stroke();
   ctx.restore();
-  ctx.font = 'bold 14px Arial';
+  ctx.font = 'bold ' + (compact ? 22 : 14) + 'px Arial';
   ctx.fillStyle = '#dcecf5';
   ctx.fillText('N', centre - 5, 18);
-  ctx.font = 'bold 12px Arial';
+  ctx.font = 'bold ' + (compact ? 24 : 12) + 'px Arial';
   ctx.fillStyle = 'rgba(205,225,238,.8)';
   ctx.textAlign = 'right';
-  ctx.fillText(cityMinimapExpanded ? 'P · SHRINK' : 'P · ZOOM', size - 10, size - 12);
+  ctx.fillText(flightModeActive ? (compact ? 'TAP · CHART' : (cityMinimapExpanded ? 'P · SHRINK · M · CHART' : 'P · ZOOM · M · CHART')) : (cityMinimapExpanded ? 'P · SHRINK' : 'P · ZOOM'), size - 10, size - 12);
   ctx.textAlign = 'left';
+}
+
+// --- enroute chart -----------------------------------------------------------
+// The minimap is a tactical crop. This is the whole archipelago: every strip,
+// its runway heading, the active contract and the observed wind on one page,
+// opened with M and frozen while it is up so it can be read in cruise.
+let flightChartOpen = false;
+let flightChartTimer = 0;
+let flightChartCanvas = null;
+let flightChartOverlay = null;
+function ensureFlightChart() {
+  if (flightChartOverlay) return;
+  flightChartOverlay = $('flight-chart');
+  flightChartCanvas = $('chart-canvas');
+  $('chart-close')?.addEventListener('click', closeFlightChart);
+}
+function toggleFlightChart() {
+  if (!running || !flightModeActive) return;
+  ensureFlightChart();
+  if (!flightChartOverlay) return;
+  flightChartOpen = !flightChartOpen;
+  flightChartOverlay.classList.toggle('hidden', !flightChartOpen);
+  document.body.classList.toggle('flight-chart-open', flightChartOpen);
+  Object.keys(keys).forEach((key) => { keys[key] = false; });
+  if (flightChartOpen) {
+    flightChartTimer = 0;
+    drawFlightChart();
+    // A second pass after the overlay is visible avoids a first-frame composite
+    // that can still show the pre-open label set under the new contract.
+    requestAnimationFrame(() => { if (flightChartOpen) drawFlightChart(); });
+  }
+  playTone(flightChartOpen ? 660 : 520, 0.06, 'sine', 0.03);
+}
+function closeFlightChart() {
+  if (!flightChartOpen) return;
+  flightChartOpen = false;
+  flightChartOverlay?.classList.add('hidden');
+  document.body.classList.remove('flight-chart-open');
+}
+function updateFlightChart(dt) {
+  if (!flightChartOpen) return;
+  flightChartTimer -= dt;
+  if (flightChartTimer > 0) return;
+  flightChartTimer = 0.3;
+  drawFlightChart();
+}
+function drawFlightChart() {
+  ensureFlightChart();
+  if (!flightChartCanvas || !cityPlaneRig) return;
+  const ctx = flightChartCanvas.getContext('2d');
+  if (!ctx) return;
+  const size = flightChartCanvas.width;
+  // The chart is a 1024 px canvas drawn into the card. On a phone it is shown
+  // at a third of that width, so type has to be sized for the glass, not the
+  // backing store, or every label lands at 5 px tall.
+  const compact = window.innerWidth <= 680;
+  let minX = cityPlaneRig.position.x - 600, maxX = cityPlaneRig.position.x + 600;
+  let minZ = cityPlaneRig.position.z - 600, maxZ = cityPlaneRig.position.z + 600;
+  for (const site of cityLandingSites) {
+    const reach = Math.max(130, (site.radius || 80) + 80);
+    minX = Math.min(minX, site.x - reach);
+    maxX = Math.max(maxX, site.x + reach);
+    minZ = Math.min(minZ, site.z - reach);
+    maxZ = Math.max(maxZ, site.z + reach);
+  }
+  if (cityMinimapMapBounds) {
+    minX = Math.min(minX, cityMinimapMapBounds.minX - 80);
+    maxX = Math.max(maxX, cityMinimapMapBounds.maxX + 80);
+    minZ = Math.min(minZ, cityMinimapMapBounds.minZ - 80);
+    maxZ = Math.max(maxZ, cityMinimapMapBounds.maxZ + 80);
+  }
+  const spanX = Math.max(600, maxX - minX);
+  const spanZ = Math.max(600, maxZ - minZ);
+  const pad = 58;
+  const scale = Math.min((size - pad * 2) / spanX, (size - pad * 2) / spanZ);
+  const originX = (size - spanX * scale) / 2;
+  const originY = (size - spanZ * scale) / 2;
+  const sx = (x) => originX + (x - minX) * scale;
+  // +Z is north on this chart, so screen Y runs down from the maximum Z.
+  const sy = (z) => originY + (maxZ - z) * scale;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#07141d';
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#0b2634';
+  ctx.fillRect(pad * 0.4, pad * 0.4, size - pad * 0.8, size - pad * 0.8);
+  // One-kilometre graticule.
+  ctx.strokeStyle = 'rgba(120,190,215,.12)';
+  ctx.lineWidth = 1;
+  const gridStep = scale * 1000 >= 26 ? 1000 : 2000;
+  for (let x = Math.ceil(minX / gridStep) * gridStep; x <= maxX; x += gridStep) {
+    ctx.beginPath(); ctx.moveTo(sx(x), pad * 0.4); ctx.lineTo(sx(x), size - pad * 0.4); ctx.stroke();
+  }
+  for (let z = Math.ceil(minZ / gridStep) * gridStep; z <= maxZ; z += gridStep) {
+    ctx.beginPath(); ctx.moveTo(pad * 0.4, sy(z)); ctx.lineTo(size - pad * 0.4, sy(z)); ctx.stroke();
+  }
+  // Bake the city street plan into the chart so the urban island reads exactly
+  // like it does in the cockpit minimap.
+  if (cityMinimapMap && cityMinimapMapBounds) {
+    const bounds = cityMinimapMapBounds;
+    ctx.save();
+    ctx.globalAlpha = 0.78;
+    ctx.drawImage(cityMinimapMap, sx(bounds.minX), sy(bounds.maxZ), (bounds.maxX - bounds.minX) * scale, (bounds.maxZ - bounds.minZ) * scale);
+    ctx.restore();
+  }
+  // The contract strip gets one label with the range; the same strip's plain
+  // name is skipped below so the two do not stack on top of each other.
+  const destination = pilotDestinationSite();
+  const drawRunway = (site, lineWidth) => {
+    const heading = site.heading;
+    const half = (site.length || 160) / 2;
+    const x1 = sx(site.x - Math.sin(heading) * half), y1 = sy(site.z - Math.cos(heading) * half);
+    const x2 = sx(site.x + Math.sin(heading) * half), y2 = sy(site.z + Math.cos(heading) * half);
+    ctx.strokeStyle = 'rgba(238,244,242,.94)';
+    ctx.lineWidth = Math.max(2, lineWidth);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    return { x1, y1, x2, y2 };
+  };
+  for (const site of cityLandingSites) {
+    const px = sx(site.x), py = sy(site.z);
+    if (site.island) {
+      const radius = Math.max(7, (site.radius || 40) * scale);
+      ctx.beginPath();
+      ctx.arc(px, py, radius * 1.16, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(224,210,166,.66)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(57,94,64,.96)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(160,210,175,.5)';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      drawRunway(site, Math.max(2, (site.width || 24) * scale * 0.9));
+    } else {
+      ctx.fillStyle = 'rgba(77,96,110,.9)';
+      const w = (site.width || 34) * scale;
+      const l = (site.length || 280) * scale;
+      ctx.save();
+      ctx.translate(px, py);
+      // Canvas y grows downward while the chart's z grows upward, so the pad
+      // takes the un-negated heading to lie along the runway line below.
+      ctx.rotate(site.heading);
+      ctx.fillRect(-w / 2 - 8, -l / 2, w + 16, l);
+      ctx.restore();
+      drawRunway(site, Math.max(2, (site.width || 34) * scale));
+    }
+    // Runway number at each end, so the chart is a real approach briefing.
+    const numberLow = runwayNumber(site.heading);
+    const numberHigh = runwayNumber(site.heading + Math.PI);
+    const hx = Math.sin(site.heading), hz = Math.cos(site.heading);
+    const half = (site.length || 160) / 2;
+    ctx.font = 'bold ' + (compact ? 22 : 12) + 'px Arial';
+    ctx.fillStyle = 'rgba(240,248,252,.92)';
+    ctx.textAlign = 'center';
+    ctx.fillText(numberLow, sx(site.x - hx * half), sy(site.z - hz * half) + 18);
+    ctx.fillText(numberHigh, sx(site.x + hx * half), sy(site.z + hz * half) - 8);
+    const isDestinationSite = destination &&
+      (destination === site ||
+        destination.name.trim().toLowerCase() === site.name.trim().toLowerCase() ||
+        Math.hypot(destination.x - site.x, destination.z - site.z) < 1);
+    if (isDestinationSite) {
+      // One label for the contract strip: the site name and the live range in
+      // the same magenta as the course line, so it can never stack with a
+      // separate destination caption.
+      const range = Math.round(Math.hypot(site.x - cityPlaneRig.position.x, site.z - cityPlaneRig.position.z));
+      const label = site.name + ' · ' + (range >= 1000 ? (range / 1000).toFixed(1) + ' KM' : range + ' M');
+      ctx.font = 'bold ' + (compact ? 30 : 16) + 'px Arial';
+      const labelWidth = ctx.measureText(label).width;
+      const offset = compact ? 14 : 10;
+      const fitsRight = px + offset + labelWidth <= size - 12;
+      const labelX = fitsRight ? px + offset : Math.max(12, px - offset);
+      const labelY = py - (compact ? 16 : 12);
+      ctx.textAlign = fitsRight ? 'left' : 'right';
+      ctx.lineWidth = compact ? 5 : 3;
+      ctx.strokeStyle = 'rgba(4,16,26,.85)';
+      ctx.strokeText(label, labelX, labelY);
+      ctx.fillStyle = '#ffd0ef';
+      ctx.fillText(label, labelX, labelY);
+      ctx.textAlign = 'left';
+    } else {
+      // Smaller type and the label sits above the island, clear of the runway
+      // numbers; a dark halo keeps it readable when labels are close together.
+      ctx.font = 'bold ' + (compact ? (site.island ? 26 : 22) : (site.island ? 15 : 13)) + 'px Arial';
+      const label = site.name;
+      const labelWidth = ctx.measureText(label).width;
+      const offset = compact ? 14 : 10;
+      const fitsRight = px + offset + labelWidth <= size - 12;
+      const labelX = fitsRight ? px + offset : Math.max(12, px - offset);
+      const labelY = py - (site.island
+        ? Math.max(compact ? 16 : 10, (site.radius || 40) * scale * (compact ? 0.95 : 0.7))
+        : (compact ? 13 : 10));
+      ctx.textAlign = fitsRight ? 'left' : 'right';
+      ctx.lineWidth = compact ? 5 : 3;
+      ctx.strokeStyle = 'rgba(4,16,26,.85)';
+      ctx.strokeText(label, labelX, labelY);
+      ctx.fillStyle = site.island ? '#c9f2d7' : '#bfe9ff';
+      ctx.fillText(label, labelX, labelY);
+      ctx.textAlign = 'left';
+    }
+  }
+  // The flight plan: plane to the active contract strip.
+  if (destination) {
+    const ax = sx(cityPlaneRig.position.x), ay = sy(cityPlaneRig.position.z);
+    const bx = sx(destination.x), by = sy(destination.z);
+    ctx.save();
+    ctx.setLineDash([12, 9]);
+    ctx.strokeStyle = 'rgba(255,106,205,.8)';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#ff6acd';
+    ctx.fillRect(-8, -8, 16, 16);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(-8, -8, 16, 16);
+    ctx.restore();
+  }
+  // Aircraft, heading up the page (0 = north / +Z).
+  const px = sx(cityPlaneRig.position.x), py = sy(cityPlaneRig.position.z);
+  for (const ring of [1000, 2000, 3000]) {
+    const radius = ring * scale;
+    if (radius > size * 0.7) continue;
+    ctx.beginPath();
+    ctx.arc(px, py, radius, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(120,210,235,.14)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(planeHeading);
+  ctx.fillStyle = '#45d9ff';
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, -17); ctx.lineTo(12, 13); ctx.lineTo(0, 7); ctx.lineTo(-12, 13);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  // Compass rose, wind and scale.
+  ctx.save();
+  ctx.translate(size - 74, 72);
+  ctx.strokeStyle = 'rgba(180,225,240,.55)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#d9f3ff';
+  ctx.font = 'bold ' + (compact ? 26 : 16) + 'px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('N', 0, -34);
+  ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(5, 0); ctx.lineTo(-5, 0); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  const wind = flightWindAt();
+  const windKnots = Math.round(Math.hypot(wind.x, wind.z) * 1.944);
+  const windFrom = Math.round(((wind.from * 180 / Math.PI) + 360) % 360) % 360;
+  ctx.save();
+  ctx.translate(72, size - 64);
+  ctx.rotate(Math.atan2(-wind.z, wind.x));
+  ctx.strokeStyle = '#9fe7ff';
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(16, 0); ctx.lineTo(6, -8); ctx.moveTo(16, 0); ctx.lineTo(6, 8); ctx.stroke();
+  ctx.restore();
+  ctx.font = 'bold ' + (compact ? 26 : 15) + 'px Arial';
+  ctx.fillStyle = '#9fe7ff';
+  ctx.textAlign = 'left';
+  ctx.fillText('WIND ' + String(windFrom).padStart(3, '0') + '° / ' + String(windKnots).padStart(2, '0') + ' KT', 100, size - 58);
+  const metresPerPixel = 1 / scale;
+  const raw = 150 * metresPerPixel;
+  const step = raw >= 1000 ? Math.max(1000, Math.round(raw / 1000) * 1000) : Math.max(100, Math.round(raw / 100) * 100);
+  const bar = step * scale;
+  ctx.strokeStyle = 'rgba(220,240,250,.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(100, size - 34); ctx.lineTo(100 + bar, size - 34);
+  ctx.moveTo(100, size - 40); ctx.lineTo(100, size - 28);
+  ctx.moveTo(100 + bar, size - 40); ctx.lineTo(100 + bar, size - 28);
+  ctx.stroke();
+  ctx.font = 'bold ' + (compact ? 24 : 14) + 'px Arial';
+  ctx.fillStyle = '#dcecf5';
+  ctx.fillText(step >= 1000 ? (step / 1000).toFixed(0) + ' KM' : step + ' M', 100, size - 46);
+  ctx.font = 'bold ' + (compact ? 22 : 13) + 'px Arial';
+  ctx.fillStyle = 'rgba(180,210,225,.75)';
+  ctx.fillText('OPEN SKY · ENROUTE CHART · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), 40, 54);
 }
 
 function updateCityChaseReasonHud() {
@@ -5151,13 +6137,26 @@ const CITY_TILE_STREAM_INTERVAL = 0.12;
 const CITY_TILE_LOAD_PER_TICK = 2;
 let cityRenderTiles = [];
 let cityRenderAlwaysCount = 0;
+// Meshes that belong to a streamed tile: the flight LOD handles them through
+// the tile lists, and the always-visible pass must not touch them twice.
+const cityTileMeshes = new WeakSet();
 let cityRenderStreamTimer = 0;
 let cityRenderFirstFill = true;
 
 function setCityRenderTileVisible(tile, visible) {
   if (tile.loaded === visible) return;
   tile.loaded = visible;
-  for (const mesh of tile.meshes) mesh.visible = visible;
+  for (const mesh of tile.meshes) {
+    // A tile that streams in while the aircraft is high must honour the flight
+    // LOD's prop culling, or small meshes pop in under the skyline.
+    if (visible && cityFlightLodActive && !mesh.userData.cityFlightLod &&
+        cityMeshTriangles(mesh.geometry) < CITY_FLIGHT_LOD_HIDE_TRIS) {
+      mesh.userData.flightLodHidden = true;
+      mesh.visible = false;
+      continue;
+    }
+    mesh.visible = visible;
+  }
 }
 
 function buildCityRenderTiles(mapRoot) {
@@ -5183,6 +6182,7 @@ function buildCityRenderTiles(mapRoot) {
     let tile = buckets.get(key);
     if (!tile) buckets.set(key, tile = { key, x: 0, z: 0, count: 0, meshes: [], loaded: false, distanceSq: 0 });
     tile.meshes.push(object);
+    cityTileMeshes.add(object);
     tile.x += center.x;
     tile.z += center.z;
     tile.count++;
@@ -5234,6 +6234,163 @@ function updateCityRenderTiles(dt) {
   const perTick = flightModeActive ? 8 : CITY_TILE_LOAD_PER_TICK;
   for (const tile of pending.slice(0, perTick)) setCityRenderTileVisible(tile, true);
 }
+// --- flight LOD for the city -------------------------------------------------
+// The authored buildings hold about a million triangles. From altitude that
+// facade detail is sub-pixel, so the heaviest meshes get a simplified copy that
+// is swapped in while airborne and swapped back on approach. Only the big
+// meshes are processed (the top twenty carry almost all the triangles), and the
+// build is budgeted across frames so it never stalls the city load.
+const CITY_FLIGHT_LOD_MIN_TRIS = 6000;
+const CITY_FLIGHT_LOD_RATIO = 0.16;
+// Street furniture and shop dressing is sub-pixel from altitude: hiding meshes
+// this small removes draw calls without changing the skyline.
+const CITY_FLIGHT_LOD_HIDE_TRIS = 800;
+let cityFlightLodQueue = [];
+let cityFlightLodQueuedAt = 0;
+let cityFlightLodActive = false;
+// Debug/testing override: null follows altitude, true/false forces the swap.
+let cityFlightLodOverride = null;
+
+function cityMeshTriangles(geometry) {
+  if (!geometry) return 0;
+  return (geometry.index ? geometry.index.count : (geometry.attributes.position?.count || 0)) / 3;
+}
+
+function queueCityFlightLod() {
+  cityFlightLodQueue = [];
+  cityFlightLodQueuedAt = performance.now();
+  for (const tile of cityRenderTiles) {
+    for (const mesh of tile.meshes) {
+      if (mesh.userData.cityFlightLod) continue;
+      if (cityMeshTriangles(mesh.geometry) < CITY_FLIGHT_LOD_MIN_TRIS) continue;
+      cityFlightLodQueue.push(mesh);
+    }
+  }
+  cityFlightLodQueue.sort((a, b) => cityMeshTriangles(b.geometry) - cityMeshTriangles(a.geometry));
+}
+
+// Imported GLB attributes can be interleaved, which both the welder and
+// meshoptimizer refuse. A plain-attribute copy is cheap next to the geometry it
+// lets us simplify, and it is only ever used for the flight LOD.
+function deinterleaveGeometry(geometry) {
+  const next = new THREE.BufferGeometry();
+  let changed = false;
+  for (const name of Object.keys(geometry.attributes)) {
+    const attribute = geometry.attributes[name];
+    if (attribute.isInterleavedBufferAttribute) {
+      changed = true;
+      const itemSize = attribute.itemSize;
+      const array = new attribute.array.constructor(attribute.count * itemSize);
+      for (let i = 0; i < attribute.count; i++) {
+        for (let k = 0; k < itemSize; k++) array[i * itemSize + k] = attribute.getComponent(i, k);
+      }
+      next.setAttribute(name, new THREE.BufferAttribute(array, itemSize, attribute.normalized));
+    } else {
+      next.setAttribute(name, attribute);
+    }
+  }
+  if (geometry.index) next.setIndex(geometry.index);
+  return changed ? next : geometry;
+}
+
+function buildCityFlightLodFor(mesh) {
+  const geometry = mesh.geometry;
+  if (!geometry?.attributes?.position) return false;
+  if (Array.isArray(mesh.material)) return false;
+  let source = geometry;
+  if (geometry.attributes.position.isInterleavedBufferAttribute) {
+    source = deinterleaveGeometry(geometry);
+    if (source === geometry) return false;
+  }
+  // One material means the group ranges carry no information for the LOD copy,
+  // and meshoptimizer requires a single group to simplify at all.
+  if ((source.groups?.length || 0) > 1) source.clearGroups();
+  if (!source.index && meshoptSimplifier) {
+    const indices = new Uint32Array(source.attributes.position.count);
+    for (let i = 0; i < indices.length; i++) indices[i] = i;
+    source.setIndex(new THREE.BufferAttribute(indices, 1));
+  }
+  const sourceTriangles = cityMeshTriangles(source);
+  // LockBorder is right for welded vehicle shells, but the imported city is
+  // built from open facades, so every edge is a border and locking it blocks
+  // almost all collapse. The flight LOD accepts the small seam risk instead.
+  let simplified = source.index && meshoptSimplifier
+    ? simplifyGeometryWithMeshopt(source, CITY_FLIGHT_LOD_RATIO, 0.05, [])
+    : null;
+  let method = 'meshopt';
+  // If meshopt could not get below 70%, the authored mesh is open enough that
+  // welding it onto a progressively coarser grid is the better tool.
+  if (!simplified || cityMeshTriangles(simplified) > sourceTriangles * 0.7) {
+    source.computeBoundingBox();
+    const size = source.boundingBox.getSize(new THREE.Vector3());
+    const maxDimension = Math.max(size.x, size.y, size.z);
+    for (const factor of [0.03, 0.07, 0.14]) {
+      const decimated = decimateGeometryByGrid(source, Math.max(maxDimension * factor, 0.02));
+      if (decimated === source) continue;
+      if (!simplified || cityMeshTriangles(decimated) < cityMeshTriangles(simplified)) {
+        simplified = decimated;
+        method = 'grid';
+      }
+      if (cityMeshTriangles(simplified) <= sourceTriangles * 0.4) break;
+    }
+  }
+  if (!simplified) return false;
+  mesh.userData.cityFlightLod = { original: geometry, simplified, method };
+  return true;
+}
+
+function prepareCityFlightLod(budgetMs = 3) {
+  if (!cityFlightLodQueue.length) return;
+  // Prefer meshopt, which is fetched asynchronously at startup: hold the queue
+  // briefly rather than falling back to grid welding for every building.
+  if (!meshoptSimplifier && performance.now() - cityFlightLodQueuedAt < 6000) return;
+  const started = performance.now();
+  while (cityFlightLodQueue.length && performance.now() - started < budgetMs) {
+    buildCityFlightLodFor(cityFlightLodQueue.shift());
+  }
+}
+
+function applyCityFlightLod(active) {
+  if (active === cityFlightLodActive) return;
+  cityFlightLodActive = active;
+  const applyToMesh = (mesh, streamed) => {
+    const lod = mesh.userData.cityFlightLod;
+    if (active) {
+      if (lod) mesh.geometry = lod.simplified;
+      else if (cityMeshTriangles(mesh.geometry) < CITY_FLIGHT_LOD_HIDE_TRIS) {
+        mesh.userData.flightLodHidden = true;
+        mesh.visible = false;
+      }
+    } else {
+      if (mesh.userData.flightLodHidden) {
+        mesh.userData.flightLodHidden = false;
+        mesh.visible = streamed;
+      }
+      if (lod) mesh.geometry = lod.original;
+    }
+  };
+  for (const tile of cityRenderTiles) {
+    for (const mesh of tile.meshes) applyToMesh(mesh, tile.loaded);
+  }
+  // Most street dressing is not part of a named tile; it is always on screen
+  // and has to be culled from altitude as well or the draw calls stay put.
+  if (cityRoot?.traverse) {
+    cityRoot.traverse((mesh) => {
+      if (!mesh.isMesh || cityTileMeshes.has(mesh)) return;
+      applyToMesh(mesh, true);
+    });
+  }
+}
+
+function updateCityFlightLod() {
+  if (cityFlightLodOverride !== null) { applyCityFlightLod(cityFlightLodOverride); return; }
+  if (!flightModeActive) { applyCityFlightLod(false); return; }
+  const aboveGround = planeAltitude - (cityAirport?.spawn.y ?? CITY_SEA_LEVEL);
+  // Hysteresis keeps the swap from flickering on a bumpy approach.
+  const threshold = cityFlightLodActive ? 140 : 260;
+  applyCityFlightLod(!planeGrounded && aboveGround > threshold);
+}
+
 function updateCityVegetation(dt) {
   if (!cityVegetationChunks.length || !player) return;
   cityVegetationCullTimer -= dt;
@@ -5515,6 +6672,7 @@ p.mesh.material.dispose();
 particles.splice(index, 1);
 }
 }
+if (flightChartOpen) { updateFlightChart(dt); return; }
 if (!running || paused || phoneOpen) return;
 const spec = cars.find((car) => car.id === selectedCar) || cars.at(0);
 const stats = effectiveCarStats(spec);
@@ -5592,8 +6750,15 @@ requestAnimationFrame(animate);
 window.__cityFrames=(window.__cityFrames||0)+1;
 const now=performance.now();
 adaptRenderQuality(now);
+prepareCityFlightLod();
 update(Math.min(clock.getDelta(), 0.04));
 updateShadowAnchor();
+// The dome is a camera-centred backdrop, not a world object.
+ skyDome.position.copy(camera.position);
+if (citySeaMaterial && citySeaMaterial.normalMap) {
+  const seaTime = now * 0.001;
+  citySeaMaterial.normalMap.offset.set(seaTime * 0.004, seaTime * 0.0026);
+}
 renderer.render(scene, camera);
 }
 function setControl(name, value) { keys[name] = value; }
@@ -5609,12 +6774,18 @@ if (paused) {
 window.addEventListener('keydown', (event) => {
 const key = event.key.toLowerCase();
 if (event.target instanceof HTMLSelectElement) return;
+if (flightChartOpen) {
+  // Ignore auto-repeat: a held M should not flip the chart open and shut.
+  if ((key === 'm' && !event.repeat) || key === 'escape') closeFlightChart();
+  return;
+}
 if (key === 't' && running && !event.repeat) { if (!flightModeActive) togglePhone(); return; }
 if (phoneOpen) { if (key === 'escape') closePhone(); return; }
 if(cityRespawnPending){if(key==='enter')respawnCityPlayer();return;}
 if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(key)) event.preventDefault();
 if (key === 'escape' && running) { togglePause(); return; }
 if (key === 'p' && running && !event.repeat) { toggleCityMinimapSize(); return; }
+if (key === 'm' && running && flightModeActive && !event.repeat) { toggleFlightChart(); return; }
 if (key === 'arrowleft' || key === 'a') setControl('left', true);
 if (key === 'arrowright' || key === 'd') setControl('right', true);
 if (key === 'q') setControl('rudderLeft', true);
@@ -5629,6 +6800,12 @@ if (key === 'arrowup') { setControl(flightModeActive ? 'pitchDown' : 'pitchUp', 
 if (key === 'arrowdown') { setControl(flightModeActive ? 'pitchUp' : 'pitchDown', true); if (!flightModeActive) setControl('brake', true); }
 if (key === ' ') setControl('drift', true);
 if (key === 'shift') setControl('nitro', true);
+// R is the thrust-reverser mode: hold it on the ground to slow after landing
+// or to push back from the strip. It does nothing once airborne.
+if (key === 'r') {
+  setControl('reverse', true);
+  if (flightModeActive && !planeGrounded && !event.repeat) showCityHint('THRUST REVERSERS · GROUND ONLY', 1700);
+}
 if (key === 'f' && running && cityWorldReady && !event.repeat) {
   if (flightModeActive) {
     resetAircraftToRunway();
@@ -5665,6 +6842,7 @@ if (key === 'arrowup') { setControl(flightModeActive ? 'pitchDown' : 'pitchUp', 
 if (key === 'arrowdown') { setControl(flightModeActive ? 'pitchUp' : 'pitchDown', false); if (!flightModeActive) setControl('brake', false); }
 if (key === ' ') setControl('drift', false);
 if (key === 'shift') setControl('nitro', false);
+if (key === 'r') setControl('reverse', false);
 });
 window.addEventListener('blur', () => Object.keys(keys).forEach((key) => { keys[key] = false; }));
 document.querySelectorAll('[data-control]').forEach((button) => {
@@ -5987,6 +7165,7 @@ function createAircraftModel(options={}) {
   const glass=material(0x9fc4d6,0.1,0.35,{transparent:true,opacity:0.55,roughness:0.06});
   const metal=material(0xa8b4bb,0.26,0.8);
   const dark=material(0x1d2429,0.72,0.3);
+  const isJet=!!options.jet;
   const profile=[[0.06,-6.4],[0.44,-5.6],[0.58,-4.2],[0.78,-2.4],[0.94,-0.6],[0.96,1.1],[0.86,2.4],[0.62,3.3],[0.3,3.9]]
     .map(([r,y])=>new THREE.Vector2(r,y));
   const fuselageGeometry=new THREE.LatheGeometry(profile,22);
@@ -6011,6 +7190,20 @@ function createAircraftModel(options={}) {
   const leftWing=new THREE.Mesh(mainWing,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
   leftWing.scale.x=-1;leftWing.position.set(-0.7,-0.14,0.4);leftWing.rotation.z=-0.06;
   group.add(rightWing,leftWing);
+  // Flap panels on the wing trailing edge: visible control-surface movement as
+  // the flap lever comes down, instead of the wing looking identical at 0° and
+  // 30°.
+  const flapParts=[];
+  for (const side of [-1,1]) {
+    const hinge=new THREE.Group();
+    hinge.position.set(side*3.7,-0.18,-1.12);
+    const flap=new THREE.Mesh(new THREE.BoxGeometry(2.4,0.06,0.46),material(0xe4e8ea,0.34,0.4,{side:THREE.DoubleSide}));
+    flap.position.z=-0.24;
+    hinge.add(flap);
+    group.add(hinge);
+    flapParts.push(hinge);
+  }
+  group.userData.flapParts=flapParts;
   const finShape=new THREE.Shape();
   finShape.moveTo(0,0);finShape.lineTo(1.4,2.4);finShape.lineTo(2.5,2.4);finShape.lineTo(2.9,0);finShape.closePath();
   const finGeometry=new THREE.ExtrudeGeometry(finShape,{depth:0.2,bevelEnabled:false});
@@ -6026,27 +7219,49 @@ function createAircraftModel(options={}) {
   group.add(tailRight,tailLeft);
   const canopy=new THREE.Mesh(new THREE.SphereGeometry(1,20,14),glass);
   canopy.scale.set(0.8,0.52,1.9);canopy.position.set(0,0.52,0.15);group.add(canopy);
-  const cowl=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.54,1.0,18),paint);
-  cowl.rotation.x=Math.PI/2;cowl.position.set(0,0,3.35);group.add(cowl);
-  const spinner=new THREE.Mesh(new THREE.ConeGeometry(0.3,0.62,16),accent);
-  spinner.rotation.x=Math.PI/2;spinner.position.set(0,0,4.02);group.add(spinner);
-  const propeller=new THREE.Group();
-  propeller.position.set(0,0,4.05);
-  for (let b=0;b<3;b++) {
-    const holder=new THREE.Group();
-    holder.rotation.z=b*Math.PI*2/3;
-    const blade=new THREE.Mesh(new THREE.BoxGeometry(0.13,2.4,0.05),dark);
-    blade.position.y=1.2;
-    holder.add(blade);propeller.add(holder);
+  if (isJet) {
+    // Twinline jet nacelles make the top hangar aircraft read as a different
+    // machine from the prop trainers, not just a different paint job.
+    for (const side of [-1, 1]) {
+      const nacelle = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.62, 2.8, 16), paint);
+      nacelle.rotation.x = Math.PI / 2;
+      nacelle.position.set(side * 2.35, -0.32, 0.9);
+      nacelle.castShadow = true;
+      const intake = new THREE.Mesh(new THREE.CircleGeometry(0.49, 18), dark);
+      intake.position.set(side * 2.35, -0.32, 2.31);
+      const exhaust = new THREE.Mesh(new THREE.CircleGeometry(0.36, 18), new THREE.MeshBasicMaterial({ color: 0x28323a }));
+      exhaust.position.set(side * 2.35, -0.32, -0.51);
+      exhaust.rotation.y = Math.PI;
+      group.add(nacelle, intake, exhaust);
+    }
+  } else {
+    const cowl=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.54,1.0,18),paint);
+    cowl.rotation.x=Math.PI/2;cowl.position.set(0,0,3.35);group.add(cowl);
+    const spinner=new THREE.Mesh(new THREE.ConeGeometry(0.3,0.62,16),accent);
+    spinner.rotation.x=Math.PI/2;spinner.position.set(0,0,4.02);group.add(spinner);
+    const propeller=new THREE.Group();
+    propeller.position.set(0,0,4.05);
+    for (let b=0;b<3;b++) {
+      const holder=new THREE.Group();
+      holder.rotation.z=b*Math.PI*2/3;
+      const blade=new THREE.Mesh(new THREE.BoxGeometry(0.13,2.4,0.05),dark);
+      blade.position.y=1.2;
+      holder.add(blade);propeller.add(holder);
+    }
+    group.add(propeller);group.userData.propeller=propeller;
   }
-  group.add(propeller);group.userData.propeller=propeller;
+  const gearParts=[];
   for (const [x,z,strutY] of [[-1.5,-0.4,-0.62],[1.5,-0.4,-0.62],[0,2.9,-0.58]]) {
     const strut=new THREE.Mesh(new THREE.CylinderGeometry(0.055,0.055,0.95,8),metal);
     strut.position.set(x,strutY,z);
     const wheelMesh=new THREE.Mesh(new THREE.TorusGeometry(0.25,0.1,8,14),dark);
     wheelMesh.rotation.y=Math.PI/2;wheelMesh.position.set(x,strutY-0.5,z);
     group.add(strut,wheelMesh);
+    gearParts.push(strut,wheelMesh);
   }
+  // Retraction is visual only: the gear legs and wheels disappear when the
+  // lever is up, which is what the chase camera should see.
+  group.userData.gearParts=gearParts;
   for (const side of [-1,1]) {
     const stripe=new THREE.Mesh(new THREE.BoxGeometry(0.05,0.2,6.2),accent);
     stripe.position.set(side*0.9,0.04,-0.9);
@@ -6198,13 +7413,15 @@ function spawnCitySpecialVehicles() {
   if (!cityPlaneRig) {
     const strip=cityRunwaySpawn(150);
     if (strip) {
-      cityPlaneRig=createAircraftModel();
+      const aircraftSpec=selectedPlaneSpec();
+      cityPlaneRig=createAircraftModel({color:aircraftSpec.color,accent:aircraftSpec.accent,jet:aircraftSpec.jet});
       cityPlaneRig.position.set(strip.x,strip.y,strip.z);
       cityPlaneHome={x:strip.x,y:strip.y,z:strip.z,heading:strip.heading};
       cityPlaneRig.rotation.y=strip.heading;
       planeAltitude=strip.y;
       planeHeading=strip.heading;
       scene.add(cityPlaneRig);
+      mountSuppliedAircraftModel(cityPlaneRig,aircraftSpec.id);
     }
   }
 }
@@ -6280,6 +7497,15 @@ let cityFloraInfo = null;
 let cityFloraError = null;
 const cityLandingSites = [];
 const cityIslandBeacons = [];
+const cityWindsocks = [];
+let cityCloudGroup = null;
+let cityCloudBounds = null;
+let cityCloudHaze = 0;
+const cityCloudBanks = [];
+let papiUnit = null;
+let papiState = null;
+const cityReefMaterial = new THREE.MeshBasicMaterial({ color: 0x2f9fa6, transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false });
+const citySurfMaterial = new THREE.MeshBasicMaterial({ color: 0xe9fdfa, transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false });
 // Visited strips persist, so the 250-credit landing reward is a one-off per
 // island instead of a payout that can be farmed by reloading the page.
 const cityVisitedIslands = new Set((() => {
@@ -6294,18 +7520,39 @@ function saveCityIslandVisits() {
   save('tr-islands-visited', JSON.stringify([...cityVisitedIslands]));
 }
 let citySeaGroup = null;
+let citySeaMaterial = null;
 function buildCitySea() {
   if (citySeaGroup) return;
   const bounds = cityMinimapMapBounds;
   if (!bounds) return;
   const group = new THREE.Group();
   group.name = 'city_sea';
-  const water = new THREE.MeshStandardMaterial({ color: 0x155a80, roughness: 0.22, metalness: 0.35 });
-  const reach = 2600;
+  // Open water: a dark, glossy body with a scrolling normal map. The sky
+  // environment gives it a horizon reflection and the normal map supplies the
+  // swell, so the sea stops reading as a flat blue table.
+  citySeaMaterial = new THREE.MeshStandardMaterial({
+    color: 0x0a4a63,
+    roughness: 0.075,
+    metalness: 0.42,
+    normalMap: waterNormalTexture,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    envMapIntensity: 1.2
+  });
+  const water = citySeaMaterial;
+  // The playable area is a few kilometres across, but the ocean must not stop
+  // at a visible edge when a pilot ranges out past the islands. Four huge
+  // planes cost four draw calls and fade into the haze like open water.
+  const reach = 12000;
   // Four quadrants around the map, so the city itself reads as the biggest
   // island in the chain instead of floating on a hole in the world.
   const addSea = (minX, maxX, minZ, maxZ) => {
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(maxX - minX, maxZ - minZ), water);
+    const width = maxX - minX, depth = maxZ - minZ;
+    const geometry = new THREE.PlaneGeometry(width, depth);
+    // Scale the UVs by size so the swell keeps the same wavelength on every
+    // quadrant instead of stretching across the 12 km plane.
+    const uv = geometry.getAttribute('uv');
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * width / 52, uv.getY(i) * depth / 52);
+    const mesh = new THREE.Mesh(geometry, water);
     mesh.name = 'city_sea_surface';
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set((minX + maxX) / 2, CITY_SEA_LEVEL, (minZ + maxZ) / 2);
@@ -6338,6 +7585,23 @@ function makeIslandRunwayTexture(label, reciprocal) {
   ctx.lineWidth = 8;
   ctx.strokeRect(12, 12, 488, 2024);
   for (let y = 400; y < 1650; y += 96) ctx.fillRect(248, y, 16, 54);
+  // Touchdown-zone blocks and the rubber the tyres leave just past each set.
+  const rubber = seededRandom(61);
+  for (const endY of [230, 1818]) {
+    const direction = endY < 1024 ? 1 : -1;
+    for (let mark = 0; mark < 3; mark++) {
+      for (const x of [150, 362]) {
+        ctx.fillRect(x - 14, endY + direction * (18 + mark * 34) - 20, 28, 40);
+      }
+    }
+    for (let streak = 0; streak < 150; streak++) {
+      const x = 140 + rubber() * 232;
+      const y = endY + direction * (52 + rubber() * 330);
+      ctx.fillStyle = 'rgba(18,20,22,' + (0.03 + rubber() * 0.09).toFixed(3) + ')';
+      ctx.fillRect(x, y, 2 + rubber() * 3, 10 + rubber() * 78);
+    }
+  }
+  ctx.fillStyle = 'rgba(240,244,242,.95)';
   for (let i = 0; i < 6; i++) {
     const x = 92 + i * 56;
     ctx.fillRect(x, 34, 26, 90);
@@ -6457,6 +7721,457 @@ function buildIslandLandmark(spec, group, mats, stripWidth) {
   }
 }
 
+// --- weather, shorelines and airfield lighting -------------------------------
+// A windsock on a pole is the oldest wind instrument there is. The sock yaws
+// downwind and droops as the wind drops, using the same wind vector the wing
+// flies through.
+function makeWindsock(parent, x, y, z, sockMaterial, parentHeading) {
+  const pivot = new THREE.Group();
+  pivot.name = 'windsock_pivot';
+  pivot.position.set(x, y, z);
+  const sock = new THREE.Mesh(new THREE.ConeGeometry(0.5, 2.0, 8), sockMaterial);
+  sock.name = 'windsock_sock';
+  sock.position.x = 1.0;
+  sock.rotation.z = -Math.PI / 2;
+  pivot.add(sock);
+  parent.add(pivot);
+  cityWindsocks.push({ pivot, sock, parentHeading });
+  return pivot;
+}
+function updateCityWindsocks() {
+  if (!cityWindsocks.length) return;
+  const wind = flightWindAt();
+  const worldYaw = Math.atan2(-wind.z, wind.x);
+  const speed = Math.hypot(wind.x, wind.z);
+  const droop = THREE.MathUtils.clamp(1 - speed / 9, 0, 1) * 1.12;
+  for (const entry of cityWindsocks) {
+    entry.pivot.rotation.y = worldYaw - entry.parentHeading;
+    entry.sock.rotation.z = -Math.PI / 2 - droop;
+  }
+}
+// Cumulus banks give the sky depth and a real reason to watch the altimeter.
+// Each bank is one merged, vertex-coloured mesh, so the whole weather layer is
+// about ten draw calls; the banks only exist in flight and cull by distance.
+function createCityClouds() {
+  if (cityCloudGroup || !cityMinimapMapBounds) return;
+  cityCloudBounds = cityMinimapMapBounds;
+  cityCloudGroup = new THREE.Group();
+  cityCloudGroup.name = 'city_cloud_banks';
+  cityCloudGroup.visible = false;
+  const base = new THREE.SphereGeometry(1, 10, 7);
+  // A little emissive lift keeps the shaded underside of a cumulus from
+  // reading as a storm cell against the bright sky.
+  const material = new THREE.MeshStandardMaterial({
+    color: 0xf8fbfd, roughness: 1, metalness: 0, vertexColors: true,
+    emissive: 0x93a8b8, emissiveIntensity: 0.32
+  });
+  let seed = 20261202;
+  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const bounds = cityCloudBounds;
+  const centreX = (bounds.minX + bounds.maxX) / 2;
+  const centreZ = (bounds.minZ + bounds.maxZ) / 2;
+  const anchors = cityIslands.map((island, index) => ({ x: island.x + (index % 2 ? 1 : -1) * (220 + random() * 220), z: island.z - 160 - random() * 260 }));
+  anchors.push({ x: centreX - 260, z: centreZ - 240 });
+  anchors.push({ x: centreX + 340, z: centreZ - 620 });
+  anchors.push({ x: centreX - 620, z: centreZ - 980 });
+  anchors.push({ x: centreX + 160, z: centreZ - 1280 });
+  const matrix = new THREE.Matrix4();
+  const quaternion = new THREE.Quaternion();
+  const position = new THREE.Vector3();
+  const scale = new THREE.Vector3();
+  const white = new THREE.Color(0xffffff);
+  for (const anchor of anchors) {
+    const puffs = 9 + Math.floor(random() * 5);
+    const spread = 48 + random() * 52;
+    const height = 24 + random() * 16;
+    const radius = 24 + random() * 16;
+    const clusterY = 290 + random() * 300;
+    const parts = [];
+    for (let puff = 0; puff < puffs; puff++) {
+      const geometry = base.clone();
+      const scaleX = radius * (0.65 + random() * 0.8);
+      const scaleY = scaleX * (0.52 + random() * 0.26);
+      const scaleZ = radius * (0.65 + random() * 0.7);
+      position.set((random() - 0.5) * spread * 1.9, (random() - 0.5) * height * 0.8, (random() - 0.5) * spread);
+      quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), random() * Math.PI * 2);
+      scale.set(scaleX, scaleY, scaleZ);
+      matrix.compose(position, quaternion, scale);
+      geometry.applyMatrix4(matrix);
+      geometry.computeBoundingBox();
+      const points = geometry.attributes.position;
+      const colors = new Float32Array(points.count * 3);
+      for (let vertex = 0; vertex < points.count; vertex++) {
+        // Sunlit tops, cool shaded bases. The fleet of overlapping spheres reads
+        // as one soft cumulus instead of a pile of balls.
+        const t = THREE.MathUtils.clamp((points.getY(vertex) + height * 0.7) / (height * 1.5), 0, 1);
+        const shade = 0.8 + t * 0.2;
+        colors[vertex * 3] = shade;
+        colors[vertex * 3 + 1] = shade * 0.997 + 0.003;
+        colors[vertex * 3 + 2] = shade * 0.99 + 0.01;
+      }
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      parts.push(geometry);
+    }
+    const merged = mergeGeometries(parts, false);
+    if (!merged) continue;
+    const mesh = new THREE.Mesh(merged, material);
+    mesh.name = 'cloud_bank';
+    mesh.visible = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    const cx = anchor.x + (random() - 0.5) * 240;
+    const cz = anchor.z + (random() - 0.5) * 200;
+    mesh.position.set(cx, clusterY, cz);
+    mesh.userData.cloud = {
+      cx, cy: clusterY, cz,
+      rx: spread * 1.9 + radius * 0.9,
+      ry: height * 0.9 + radius * 0.5,
+      rz: spread * 1.1 + radius * 0.9
+    };
+    cityCloudBanks.push(mesh);
+    cityCloudGroup.add(mesh);
+  }
+  scene.add(cityCloudGroup);
+  console.info('Built the cumulus layer:', cityCloudBanks.length, 'banks');
+}
+function updateCityClouds(dt) {
+  if (!cityCloudGroup) return;
+  cityCloudGroup.visible = flightModeActive;
+  const hazeNode = document.getElementById('cloud-haze');
+  let target = 0;
+  if (flightModeActive && cityPlaneRig && !planeGrounded) {
+    const px = cityPlaneRig.position.x;
+    const pz = cityPlaneRig.position.z;
+    const py = planeAltitude;
+    const wind = flightWindAt();
+    for (const mesh of cityCloudBanks) {
+      const cloud = mesh.userData.cloud;
+      // Drift with the same wind the aircraft feels, wrapping around the chain.
+      mesh.position.x += wind.x * dt * 0.22;
+      mesh.position.z += wind.z * dt * 0.22;
+      if (cityCloudBounds) {
+        if (mesh.position.x > cityCloudBounds.maxX + 900) mesh.position.x = cityCloudBounds.minX - 900;
+        if (mesh.position.x < cityCloudBounds.minX - 900) mesh.position.x = cityCloudBounds.maxX + 900;
+        if (mesh.position.z > cityCloudBounds.maxZ + 1200) mesh.position.z = cityCloudBounds.minZ - 1200;
+        if (mesh.position.z < cityCloudBounds.minZ - 1600) mesh.position.z = cityCloudBounds.maxZ + 900;
+      }
+      cloud.cx = mesh.position.x;
+      cloud.cz = mesh.position.z;
+      const dx = (px - cloud.cx) / cloud.rx;
+      const dz = (pz - cloud.cz) / cloud.rz;
+      const dy = (py - cloud.cy) / cloud.ry;
+      const q = dx * dx + dz * dz + dy * dy;
+      mesh.visible = Math.hypot(px - cloud.cx, pz - cloud.cz) < 1850;
+      if (q < 1) target = Math.max(target, THREE.MathUtils.clamp((1 - q) * 2.4, 0.14, 0.76));
+    }
+    if (target > 0.2) cameraShake = Math.max(cameraShake, target * 0.11);
+  }
+  cityCloudHaze = THREE.MathUtils.damp(cityCloudHaze, target, 2.4, dt);
+  if (hazeNode) hazeNode.style.opacity = (cityCloudHaze > 0.01 ? cityCloudHaze : 0).toFixed(3);
+}
+// Precision approach path indicator: four lights beside the touchdown zone
+// that read white above the 3-degree path and red below it. Two white and two
+// red means the aircraft is on slope.
+function makeLightSpriteTexture() {
+  const canvasEl = document.createElement('canvas');
+  canvasEl.width = 64;
+  canvasEl.height = 64;
+  const ctx = canvasEl.getContext('2d');
+  const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gradient.addColorStop(0, 'rgba(255,255,255,1)');
+  gradient.addColorStop(0.22, 'rgba(255,255,255,0.96)');
+  gradient.addColorStop(0.55, 'rgba(255,255,255,0.3)');
+  gradient.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, 64, 64);
+  const texture = new THREE.CanvasTexture(canvasEl);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+function createPapiUnit() {
+  if (papiUnit) return;
+  const texture = makeLightSpriteTexture();
+  const group = new THREE.Group();
+  group.name = 'papi_approach_lights';
+  group.visible = false;
+  // Modelled hardware instead of four floating billboards: a housing bar on two
+  // posts, a four-cell cabinet and glass lenses. The sprite stays as the lamp
+  // bloom on top of the lens.
+  const housing = material(0x272c30, 0.72, 0.3);
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(30.4, 0.7, 0.95), housing);
+  bar.position.y = -0.55;
+  group.add(bar);
+  for (const x of [-13.6, 13.6]) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 1.5, 8), housing);
+    post.position.set(x, -1.6, 0);
+    group.add(post);
+  }
+  const lights = [];
+  const halos = [];
+  for (let index = 0; index < 4; index++) {
+    const x = (index - 1.5) * 6.5;
+    const cabinet = new THREE.Mesh(new THREE.BoxGeometry(5.2, 1.5, 1.0), housing);
+    cabinet.position.set(x, 0.35, -0.05);
+    group.add(cabinet);
+    const lens = new THREE.Mesh(
+      new THREE.BoxGeometry(4.0, 0.85, 0.14),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false, fog: false })
+    );
+    lens.position.set(x, 0.35, 0.48);
+    group.add(lens);
+    lights.push(lens);
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: texture, color: 0xffffff, transparent: true, depthWrite: false,
+      toneMapped: false, fog: false, opacity: 0.55
+    }));
+    halo.scale.set(6, 6, 1);
+    halo.position.set(x, 0.35, 0.55);
+    group.add(halo);
+    halos.push(halo);
+  }
+  scene.add(group);
+  papiUnit = { group, lights, halos };
+}
+// The runway end the aircraft is actually approaching, plus the glidepath
+// angle. Returns null when the aircraft is not on a usable final.
+function aircraftApproach() {
+  if (!flightModeActive || !cityPlaneRig || planeGrounded) return null;
+  const px = cityPlaneRig.position.x;
+  const pz = cityPlaneRig.position.z;
+  const py = planeAltitude;
+  let best = null;
+  for (const site of cityLandingSites) {
+    if (!site.length || site.length < 120) continue;
+    const hx = Math.sin(site.heading);
+    const hz = Math.cos(site.heading);
+    const along = (px - site.x) * hx + (pz - site.z) * hz;
+    const end = along >= 0 ? 1 : -1;
+    const ox = hx * end;
+    const oz = hz * end;
+    const tx = site.x + ox * (site.length / 2);
+    const tz = site.z + oz * (site.length / 2);
+    const outward = (px - tx) * ox + (pz - tz) * oz;
+    // A PAPI is only meaningful on a stabilised final: well outside the
+    // threshold button, close to the centreline and inside the glidepath cone.
+    // Without these limits every nearby strip claims the aircraft as it passes.
+    if (outward < 250) continue;
+    const lateral = Math.abs((px - tx) * -oz + (pz - tz) * ox);
+    if (lateral > Math.min(450, Math.max(110, outward * 0.15))) continue;
+    const distance = Math.hypot(px - tx, pz - tz);
+    if (distance > 3600) continue;
+    const groundY = site.y ?? CITY_SEA_LEVEL;
+    const angle = Math.atan2(Math.max(0, py - groundY), Math.max(1, outward)) * 180 / Math.PI;
+    if (angle > 6.8) continue;
+    const score = lateral + Math.abs(angle - 3) * 120 + outward * 0.02;
+    if (best && score >= best.score) continue;
+    best = { site, ox, oz, tx, tz, outward, lateral, distance, score, angle, landingHeading: Math.atan2(-ox, -oz) };
+  }
+  if (!best) return null;
+  const thresholds = [2.6, 2.95, 3.3, 3.65];
+  best.colors = thresholds.map((limit) => best.angle > limit ? 'w' : 'r');
+  best.whites = best.colors.filter((color) => color === 'w').length;
+  return best;
+}
+function updatePapiLights() {
+  if (!papiUnit) return;
+  const approach = aircraftApproach();
+  papiState = approach;
+  if (!approach) {
+    papiUnit.group.visible = false;
+    return;
+  }
+  const { site, ox, oz, landingHeading } = approach;
+  const leftX = -oz;
+  const leftZ = ox;
+  const groundY = site.y ?? CITY_SEA_LEVEL;
+  papiUnit.group.position.set(
+    site.x + ox * (site.length / 2) + leftX * (site.width / 2 + 6),
+    groundY + 1.15,
+    site.z + oz * (site.length / 2) + leftZ * (site.width / 2 + 6)
+  );
+  papiUnit.group.rotation.y = landingHeading;
+  papiUnit.group.visible = true;
+  for (let index = 0; index < 4; index++) {
+    const color = approach.colors[index] === 'w' ? 0xf8fbff : 0xff2a1f;
+    papiUnit.lights[index].material.color.setHex(color);
+    if (papiUnit.halos) papiUnit.halos[index].material.color.setHex(color);
+  }
+}
+// --- island terrain ----------------------------------------------------------
+// The islands are no longer extruded discs. Each one is a radial heightfield:
+// a lobed coastline, a sand shelf, a cliff ring that dives below the waterline,
+// rolling ground and (on the high islands) a real hill or volcanic crater. The
+// runway corridor, apron and landmark pads are graded flat, so the existing
+// ground queries, touchdown tests and wall collisions keep working unchanged.
+const islandSmoothstep = (edge0, edge1, value) => {
+  const t = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+};
+function makeIslandTerrain(spec, index, islandTop) {
+  const radius = spec.radius;
+  const phase = index * 1.73 + 0.4;
+  const lobes = Math.max(1, spec.lobes ?? 1);
+  const lobeAmp = 0.045 + Math.min(3, lobes) * 0.032;
+  const coastAt = (angle) => radius * (1
+    + lobeAmp * Math.sin(lobes * 2 * angle + phase)
+    + lobeAmp * 0.5 * Math.sin(5 * angle - phase * 1.7)
+    + lobeAmp * 0.24 * Math.sin(9 * angle + phase * 0.6));
+  const hillAmp = spec.hill ? spec.hill : (spec.theme === 'rocky' ? 7 : 1.6);
+  const hillX = radius * 0.58, hillZ = -radius * 0.42;
+  const hillR = radius * 0.38;
+  const volcanic = spec.theme === 'volcanic';
+  const rocky = spec.theme === 'rocky' || volcanic;
+  const stripWidth = Math.min(28, Math.max(22, radius * 0.26));
+  const apronX = -Math.max(30, radius * 0.5);
+  const landmark = ISLAND_LANDMARK_SPOTS[spec.landmark];
+  const pad = (lx, lz) => {
+    const rect = (halfX, halfZ, featherX, featherZ) =>
+      (1 - islandSmoothstep(halfX, halfX + featherX, Math.abs(lx)))
+      * (1 - islandSmoothstep(halfZ, halfZ + featherZ, Math.abs(lz)));
+    let value = rect(stripWidth / 2 + 18, spec.strip / 2 + 34, 16, 26);
+    value = Math.max(value, 1 - islandSmoothstep(26, 46, Math.hypot(lx - apronX, lz - 6)));
+    if (landmark) {
+      value = Math.max(value, 1 - islandSmoothstep(
+        landmark.r * 0.9, landmark.r * 1.6,
+        Math.hypot(lx - landmark.x * radius, lz - landmark.z * radius)
+      ));
+    }
+    return value;
+  };
+  const heightAt = (lx, lz) => {
+    const angle = Math.atan2(lz, lx);
+    const coast = coastAt(angle);
+    const distance = Math.hypot(lx, lz);
+    const t = Math.min(1, distance / coast);
+    // A raised inland shelf keeps the island above the beach instead of
+    // reading as a sandbar, then rolling ground and the hill sit on top.
+    const inland = 1 - islandSmoothstep(0.56, 0.87, t);
+    const baseLift = 1.6 + Math.min(1.5, islandTop * 0.14);
+    const swell = Math.sin(lx * 0.037 + phase) * Math.cos(lz * 0.043 - phase)
+      + 0.5 * Math.sin((lx + lz) * 0.085 + phase * 2.3)
+      + 0.25 * Math.cos((lx - lz) * 0.16);
+    let height = baseLift * inland
+      + swell * (0.6 + Math.min(1.2, hillAmp * 0.09)) * (1 - islandSmoothstep(0.36, 0.84, t));
+    if (spec.hill) {
+      const hillDistance = Math.hypot(lx - hillX, lz - hillZ);
+      const bump = hillAmp * 1.35 * Math.exp(-Math.pow(hillDistance / hillR, 2));
+      // A volcano gets a crater instead of a summit.
+      height += volcanic
+        ? bump - hillAmp * 0.95 * Math.exp(-Math.pow(hillDistance / (hillR * 0.3), 2))
+        : bump;
+    }
+    // Sand shelf at the waterline, then a steep cliff plunge.
+    height -= islandSmoothstep(0.66, 1.0, t) * (islandTop + 4.6);
+    // Broken rock, ridges and a wind-blown dune ripple just above the beach.
+    height += (Math.sin(lx * 0.1 + phase * 2) * Math.cos(lz * 0.115 - phase)
+      + 0.55 * Math.sin((lx - lz) * 0.185 + phase)
+      + 0.3 * Math.cos(lx * 0.31 - lz * 0.24)) * 0.55 * (1 - t);
+    height += Math.sin(angle * 9 + phase) * 0.22
+      * islandSmoothstep(0.55, 0.8, t) * (1 - islandSmoothstep(0.82, 0.95, t));
+    // Grade the airfield, apron and landmark pads flat.
+    return height * (1 - pad(lx, lz));
+  };
+  const segments = 128;
+  const rings = 30;
+  const positions = [0, heightAt(0, 0), 0];
+  const uvs = [0.5, 0.5];
+  for (let ring = 1; ring <= rings; ring++) {
+    const tr = ring / rings;
+    for (let segment = 0; segment < segments; segment++) {
+      const angle = segment / segments * Math.PI * 2;
+      const distance = coastAt(angle) * Math.pow(tr, 1.06) * 1.05;
+      const lx = Math.cos(angle) * distance;
+      const lz = Math.sin(angle) * distance;
+      positions.push(lx, heightAt(lx, lz), lz);
+      uvs.push(lx / 38 + 0.5, lz / 38 + 0.5);
+    }
+  }
+  const indices = [];
+  for (let segment = 0; segment < segments; segment++) {
+    const next = (segment + 1) % segments;
+    indices.push(0, 1 + next, 1 + segment);
+  }
+  for (let ring = 1; ring < rings; ring++) {
+    const inner = 1 + (ring - 1) * segments;
+    const outer = 1 + ring * segments;
+    for (let segment = 0; segment < segments; segment++) {
+      const next = (segment + 1) % segments;
+      indices.push(inner + segment, outer + next, outer + segment);
+      indices.push(inner + segment, inner + next, outer + next);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  // Vertex colours carry the biome blend, the detail map the fine texture.
+  const theme = ISLAND_THEMES[spec.theme] || ISLAND_THEMES.tropical;
+  const sandColor = new THREE.Color(theme.sand);
+  const grassColor = new THREE.Color(theme.grass);
+  const rockColor = new THREE.Color(theme.rock);
+  const wetColor = sandColor.clone().multiplyScalar(0.72);
+  const colors = new Float32Array(positions.length);
+  const normal = geometry.getAttribute('normal');
+  const rand = seededRandom(index * 131 + 19);
+  for (let vertex = 0; vertex < positions.length / 3; vertex++) {
+    const x = positions[vertex * 3], y = positions[vertex * 3 + 1], z = positions[vertex * 3 + 2];
+    const distance = Math.hypot(x, z);
+    const t = distance / coastAt(Math.atan2(z, x));
+    const slope = 1 - Math.max(0, normal.getY(vertex));
+    let color;
+    if (y < -islandTop + 0.7) color = wetColor.clone().lerp(rockColor, 0.4);
+    else if (t > 0.89) color = sandColor.clone().lerp(wetColor, Math.max(0, t - 0.94) * 6);
+    else if (slope > 0.32 || (rocky && y > 2.4)) color = rockColor.clone().lerp(grassColor, Math.max(0, 0.45 - slope));
+    else if (t > 0.74) color = sandColor.clone().lerp(grassColor, islandSmoothstep(0.89, 0.74, t));
+    else color = grassColor.clone();
+    const grain = 0.9 + rand() * 0.2;
+    colors[vertex * 3] = color.r * grain;
+    colors[vertex * 3 + 1] = color.g * grain;
+    colors[vertex * 3 + 2] = color.b * grain;
+  }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const terrainMaterial = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: groundDetailTexture,
+    normalMap: groundNormalTexture,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.94,
+    metalness: 0,
+    envMapIntensity: 0.4
+  });
+  const mesh = new THREE.Mesh(geometry, terrainMaterial);
+  mesh.name = 'island_terrain';
+  mesh.receiveShadow = true;
+  mesh.userData.cityGroundSurface = true;
+  return { mesh, heightAt, coastAt, stripWidth };
+}
+// A ring band that follows the real coastline instead of a perfect circle,
+// used for the turquoise reef shelf and the surf line.
+function makeCoastBand(coastAt, innerScale, outerScale, bandMaterial) {
+  const segments = 128;
+  const positions = [];
+  for (let segment = 0; segment < segments; segment++) {
+    const angle = segment / segments * Math.PI * 2;
+    const coast = coastAt(angle);
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    positions.push(cos * coast * innerScale, 0, sin * coast * innerScale);
+    positions.push(cos * coast * outerScale, 0, sin * coast * outerScale);
+  }
+  const indices = [];
+  for (let segment = 0; segment < segments; segment++) {
+    const next = (segment + 1) % segments;
+    const inner = segment * 2, outer = segment * 2 + 1;
+    const innerNext = next * 2, outerNext = next * 2 + 1;
+    indices.push(inner, outerNext, outer);
+    indices.push(inner, innerNext, outerNext);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, bandMaterial);
+}
 function buildCityIsland(spec, index) {
   const islandTop = spec.top ?? CITY_ISLAND_TOP;
   const topY = CITY_SEA_LEVEL + islandTop;
@@ -6466,52 +8181,27 @@ function buildCityIsland(spec, index) {
   group.rotation.y = spec.heading;
   const palette = islandPalette(spec.theme);
   const { sand, grass, rock, concrete, dark, wall, roof: roofMaterial, strip, accent, glass, sock, beacon: beaconMaterial, edgeLight: edgeLightMaterial } = palette;
-  const stripWidth = Math.min(28, Math.max(22, spec.radius * 0.26));
-  // Land: a flat-topped cylinder tall enough to sink below the waterline. Its
-  // top face is the real landing surface the ground queries raycast against.
+  // Real terrain: lobed coastline, beach shelf, cliffs and a graded airfield.
+  const terrain = makeIslandTerrain(spec, index, islandTop);
+  const land = terrain.mesh;
+  const stripWidth = terrain.stripWidth;
+  const heightAt = terrain.heightAt;
+  const coastAt = terrain.coastAt;
   const height = islandTop + 4;
-  const land = new THREE.Mesh(new THREE.CylinderGeometry(spec.radius, spec.radius * 1.08, height, 30), sand);
-  land.name = 'island_land';
-  land.position.y = -height / 2;
-  land.userData.cityGroundSurface = true;
   group.add(land);
-  const lawn = new THREE.Mesh(new THREE.CircleGeometry(spec.radius * 0.9, 30), grass);
-  lawn.name = 'island_lawn';
-  lawn.rotation.x = -Math.PI / 2;
-  lawn.position.y = 0.02;
-  group.add(lawn);
-  // Broken coastlines: each island grows a couple of headlands on the sheltered
-  // side, so the six silhouettes are not the same disc from the air.
-  const lobeCount = spec.lobes ?? 1;
-  let lobeSeed = index * 137 + 29;
-  const lobeRandom = () => { lobeSeed = (lobeSeed * 9301 + 49297) % 233280; return lobeSeed / 233280; };
-  for (let lobeIndex = 0; lobeIndex < lobeCount; lobeIndex++) {
-    for (let attempt = 0; attempt < 6; attempt++) {
-      const angle = (lobeIndex / lobeCount) * Math.PI * 2 + 0.7 + index * 0.55 + attempt * 0.95 + lobeRandom() * 0.4;
-      const distance = spec.radius * (0.62 + lobeRandom() * 0.16);
-      const lobeRadius = spec.radius * (0.30 + lobeRandom() * 0.12);
-      const lobeX = Math.cos(angle) * distance;
-      const lobeZ = Math.sin(angle) * distance;
-      const gapX = Math.max(0, Math.abs(lobeX) - stripWidth / 2);
-      const gapZ = Math.max(0, Math.abs(lobeZ) - spec.strip / 2);
-      if (Math.hypot(gapX, gapZ) < lobeRadius + 10) continue;
-      const headland = new THREE.Mesh(new THREE.CylinderGeometry(lobeRadius, lobeRadius * 1.08, height, 20), sand);
-      headland.name = 'island_headland';
-      headland.position.set(lobeX, -height / 2, lobeZ);
-      headland.userData.cityGroundSurface = true;
-      group.add(headland);
-      addCityGroundMesh(headland);
-      break;
-    }
-  }
-  // A hill gives the rocky and volcanic islands a higher, cliff-backed profile.
-  if (spec.hill) {
-    const hill = new THREE.Mesh(new THREE.ConeGeometry(spec.radius * 0.36, spec.hill, 12), rock);
-    hill.name = 'island_hill';
-    hill.position.set(spec.radius * 0.58, spec.hill / 2 - 0.2, -spec.radius * 0.42);
-    group.add(hill);
-    addCityColliderMesh(hill, 0.1);
-  }
+  // A shallow turquoise reef and a surf line follow the real coastline, so the
+  // island reads as land in the sea rather than a green disc on a flat plane.
+  const reefY = CITY_SEA_LEVEL - topY + 0.06;
+  const reef = makeCoastBand(coastAt, 0.995, 1.22, cityReefMaterial);
+  reef.name = 'island_reef';
+  reef.position.y = reefY;
+  const surf = makeCoastBand(coastAt, 0.99, 1.055, citySurfMaterial);
+  surf.name = 'island_surf';
+  surf.position.y = reefY + 0.03;
+  const foam = makeCoastBand(coastAt, 1.055, 1.09, citySurfMaterial);
+  foam.name = 'island_foam';
+  foam.position.y = reefY + 0.025;
+  group.add(reef, surf, foam);
   const deck = new THREE.Mesh(new THREE.BoxGeometry(stripWidth, CITY_ISLAND_DECK, spec.strip), strip);
   deck.name = 'island_runway';
   deck.position.y = CITY_ISLAND_DECK / 2;
@@ -6551,11 +8241,8 @@ function buildCityIsland(spec, index) {
   const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 6, 8), dark);
   pole.name = 'island_windsock_pole';
   pole.position.set(-stripWidth / 2 - 4, 3, spec.strip * 0.32);
-  const windsock = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.9, 8), sock);
-  windsock.name = 'island_windsock';
-  windsock.position.set(pole.position.x - 0.8, pole.position.y + 2.6, pole.position.z);
-  windsock.rotation.z = -Math.PI / 2;
-  group.add(pole, windsock);
+  group.add(pole);
+  makeWindsock(group, pole.position.x, pole.position.y + 2.9, pole.position.z, sock, spec.heading);
   const sign = new THREE.Mesh(
     new THREE.PlaneGeometry(17, 4.2),
     new THREE.MeshBasicMaterial({ map: makeSignTexture(spec.name, '#0b1a26', '#9fe8ff'), toneMapped: false })
@@ -6600,12 +8287,17 @@ function buildCityIsland(spec, index) {
     const localZ = Math.sin(angle) * distance;
     const wx = spec.x + localX * Math.cos(spec.heading) + localZ * Math.sin(spec.heading);
     const wz = spec.z - localX * Math.sin(spec.heading) + localZ * Math.cos(spec.heading);
-    const islet = new THREE.Mesh(new THREE.CylinderGeometry(isletRadius, isletRadius * 1.12, height, 14), sand);
+    const islet = new THREE.Mesh(new THREE.CylinderGeometry(isletRadius, isletRadius * 1.16, height, 22), sand);
     islet.name = 'island_islet';
     islet.position.set(wx, isletTop - height / 2, wz);
     islet.userData.cityGroundSurface = true;
     cityRoot.add(islet);
     addCityGroundMesh(islet);
+    const isletReef = new THREE.Mesh(new THREE.RingGeometry(isletRadius * 1.02, isletRadius * 1.55, 24), cityReefMaterial);
+    isletReef.name = 'islet_reef';
+    isletReef.rotation.x = -Math.PI / 2;
+    isletReef.position.set(wx, CITY_SEA_LEVEL + 0.05, wz);
+    cityRoot.add(isletReef);
     cityIslets.push({ x: wx, z: wz, radius: isletRadius, y: isletTop });
     const boulder = new THREE.Mesh(new THREE.IcosahedronGeometry(isletRadius * 0.22, 0), rock);
     boulder.position.set(wx + isletRadius * 0.3, isletTop + isletRadius * 0.12, wz - isletRadius * 0.2);
@@ -6621,7 +8313,7 @@ function buildCityIsland(spec, index) {
     x: spec.x, z: spec.z, y: topY + CITY_ISLAND_DECK,
     heading: spec.heading, length: spec.strip, width: stripWidth
   };
-  cityIslands.push({ ...spec, index, topY, group, site, stripWidth });
+  cityIslands.push({ ...spec, index, topY, group, site, stripWidth, heightAt, coastAt });
   cityLandingSites.push(site);
   return group;
 }
@@ -6650,7 +8342,7 @@ function plantCityIslandFlora() {
       : (island.theme === 'volcanic' ? darkRocks : rocks);
     const toWorld = (localX, localZ) => ({
       x: island.x + localX * Math.cos(island.heading) + localZ * Math.sin(island.heading),
-      y: island.topY,
+      y: island.topY + (island.heightAt ? island.heightAt(localX, localZ) : 0),
       z: island.z - localX * Math.sin(island.heading) + localZ * Math.cos(island.heading)
     });
     let placed = 0;
@@ -6710,7 +8402,17 @@ function plantCityIslandFlora() {
     cityRoot.add(mesh);
   };
   const palmTrunk = new THREE.CylinderGeometry(0.22, 0.34, 4.6, 6);
-  const palmCrown = new THREE.IcosahedronGeometry(2.4, 0);
+  // A palm crown is a spray of drooping fronds, not a green ball.
+  const palmFronds = [];
+  for (let frond = 0; frond < 9; frond++) {
+    const blade = new THREE.BoxGeometry(0.6, 0.09, 3.5);
+    blade.translate(0, 0, 1.85);
+    blade.rotateX(0.52);
+    blade.rotateY(frond / 9 * Math.PI * 2);
+    palmFronds.push(blade);
+  }
+  const palmCrown = mergeGeometries(palmFronds);
+  for (const geometry of palmFronds) geometry.dispose();
   addInstances(palmTrunk, material(0x6d4f36, 1, 0), palms, [{ y: 2.3, x: 1, yScale: 1, z: 1 }], 'island_palms');
   addInstances(palmCrown, material(0x2f6b3a, 1, 0), palms, [{ y: 5.1, x: 1, yScale: 0.55, z: 1 }], 'island_palm_crowns');
   const pineTrunk = new THREE.CylinderGeometry(0.16, 0.3, 5.2, 6);
@@ -6728,7 +8430,7 @@ function plantCityIslandFlora() {
     new THREE.CylinderGeometry(0.2, 0.24, 1.5, 6).translate(-0.86, 2.5, 0)
   ]);
   addInstances(cactus, material(0x5d7c4a, 1, 0), cacti, [{ y: 0, x: 1, yScale: 1, z: 1 }], 'island_cacti');
-  const boulder = new THREE.IcosahedronGeometry(1, 0);
+  const boulder = new THREE.IcosahedronGeometry(1, 1);
   addInstances(boulder, material(0x77736a, 0.98, 0.02), rocks, [{ y: 0.4, x: 1.6, yScale: 1.1, z: 1.1 }], 'island_boulders');
   addInstances(boulder, material(0x413e3b, 0.98, 0.03), darkRocks, [{ y: 0.4, x: 1.6, yScale: 1.1, z: 1.1 }], 'island_dark_boulders');
   cityFloraInfo = { palms: palms.length, pines: pines.length, cacti: cacti.length, rocks: rocks.length, darkRocks: darkRocks.length };
@@ -6751,6 +8453,10 @@ function buildCityIslands() {
   try { plantCityIslandFlora(); } catch (error) { cityFloraError = String(error && error.stack || error); }
   cityGroundHeightCache.clear();
   indexCityWallBoxes();
+  // The menu is already on screen while the map finishes; assign the first
+  // contract here so the departure board is populated before Play is pressed.
+  ensurePilotContract();
+  refreshPilotMenu();
   console.info('Built the island chain:', cityLandingSites.map((site) => site.name));
 }
 // --- international airports --------------------------------------------------
@@ -6770,14 +8476,14 @@ function intlPalette() {
   if (!cityIntlPalette) {
     cityIntlPalette = {
       sand: material(0x8f805f, 0.97, 0.01),
-      ground: material(0x6d7a63, 1, 0),
-      apron: material(0x8b9095, 0.9, 0.02),
-      asphalt: material(0x424a52, 0.95, 0.02),
-      wall: material(0xe7e5dd, 0.82, 0.05),
-      glass: new THREE.MeshStandardMaterial({ color: 0x7fb4c9, roughness: 0.16, metalness: 0.55, transparent: true, opacity: 0.84 }),
-      roof: material(0xccced0, 0.68, 0.14),
-      steel: material(0x8d959c, 0.55, 0.4),
-      dark: material(0x2a2f35, 0.75, 0.1),
+      ground: new THREE.MeshStandardMaterial({ color: 0x71805f, map: tiledTexture(groundDetailTexture, 14, 14), normalMap: groundNormalTexture, roughness: 0.96 }),
+      apron: new THREE.MeshStandardMaterial({ color: 0xc3c5c3, map: tiledTexture(concreteTexture, 6, 10), normalMap: tiledTexture(concreteNormalTexture, 6, 10), roughness: 0.9, metalness: 0.03 }),
+      asphalt: new THREE.MeshStandardMaterial({ color: 0x5a6065, map: tiledTexture(asphalt, 2, 14), normalMap: tiledTexture(asphaltNormalTexture, 2, 14), roughness: 0.94, metalness: 0.02 }),
+      wall: new THREE.MeshStandardMaterial({ color: 0xe9e7e0, map: tiledTexture(concreteTexture, 10, 2), normalMap: tiledTexture(concreteNormalTexture, 10, 2), roughness: 0.78, metalness: 0.05 }),
+      glass: new THREE.MeshStandardMaterial({ color: 0x9fc7d6, roughness: 0.12, metalness: 0.5, transparent: true, opacity: 0.72 }),
+      roof: new THREE.MeshStandardMaterial({ color: 0xaeb4b8, map: tiledTexture(metalRoofTexture, 3, 6), roughness: 0.62, metalness: 0.38 }),
+      steel: material(0x9aa2a8, 0.42, 0.55),
+      dark: material(0x2a2f35, 0.72, 0.12),
       edgeLight: new THREE.MeshBasicMaterial({ color: 0xffeec2, toneMapped: false })
     };
   }
@@ -6786,9 +8492,360 @@ function intlPalette() {
 // A half-sunk cylinder is a barrel roof without half-cylinder UV headaches: the
 // lower half disappears inside the hall beneath it.
 function intlBarrelRoof(length, radius, roofMaterial) {
-  const roof = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, length, 18), roofMaterial);
+  const roof = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, length, 28), roofMaterial);
   roof.rotation.x = Math.PI / 2;
   return roof;
+}
+// --- airfield architecture --------------------------------------------------
+function tiledTexture(source, repeatX, repeatY) {
+  const texture = source.clone();
+  texture.needsUpdate = true;
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeatX, repeatY);
+  return texture;
+}
+// One instanced light batch for a whole field: approach bars, taxiway edges and
+// centreline lights all share the same tiny sphere geometry.
+function addAirportLights(parent, spots, colorValue, radius = 0.24) {
+  if (!spots.length) return null;
+  const mesh = new THREE.InstancedMesh(
+    new THREE.SphereGeometry(radius, 6, 5),
+    new THREE.MeshBasicMaterial({ toneMapped: false }),
+    spots.length
+  );
+  const matrix = new THREE.Matrix4();
+  const color = new THREE.Color(colorValue);
+  for (let i = 0; i < spots.length; i++) {
+    matrix.makeTranslation(spots[i][0], spots[i][1], spots[i][2]);
+    mesh.setMatrixAt(i, matrix);
+    mesh.setColorAt(i, color);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  parent.add(mesh);
+  return mesh;
+}
+function addJetBridge(parent, mats, x, z, length = 17) {
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.75, length, 14), mats.steel);
+  tube.name = 'intl_jet_bridge';
+  tube.rotation.z = Math.PI / 2;
+  tube.position.set(x + length / 2, 5.6, z);
+  const cab = airportBox(4.6, 4.6, 3.8, mats.steel);
+  cab.name = 'intl_jet_bridge_cab';
+  cab.position.set(x + length + 1.4, 5.9, z);
+  const window = airportBox(0.16, 1.5, 2.6, mats.glass);
+  window.position.set(cab.position.x + 2.34, 6.4, z);
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.46, 4.2, 8), mats.dark);
+  leg.position.set(x + length - 4, 2.4, z);
+  parent.add(tube, cab, window, leg);
+}
+function buildAirportTerminal(spec, detail, mats, solids, x, length, width, height) {
+  // The hall, glazing, piers and jet bridges live in one group, so a supplied
+  // airport model can take their place without touching the runway, lights,
+  // apron or parking that make the site landable.
+  const cluster = new THREE.Group();
+  cluster.name = 'intl_terminal_cluster';
+  detail.add(cluster);
+  const glassHeight = height * 0.58;
+  const glassMaterial = new THREE.MeshStandardMaterial({
+    map: tiledTexture(facadeTexture, Math.max(2, length / 40), Math.max(0.5, glassHeight / 14)),
+    roughness: 0.16,
+    metalness: 0.36,
+    envMapIntensity: 0.9
+  });
+  const hall = airportBox(width, height, length, mats.wall);
+  hall.name = 'intl_terminal';
+  hall.position.set(x, height / 2, 0);
+  cluster.add(hall);
+  solids.push(hall);
+  // Curtain wall: a real glazed plane with visible mullions, inset under a
+  // cantilevered canopy, instead of a translucent box floating in the hall.
+  const glazing = new THREE.Mesh(new THREE.PlaneGeometry(length - 4, glassHeight), glassMaterial);
+  glazing.name = 'intl_terminal_glazing';
+  glazing.rotation.y = Math.PI / 2;
+  glazing.position.set(x + width / 2 + 0.08, glassHeight / 2 + 0.7, 0);
+  cluster.add(glazing);
+  const mullionGeometry = [];
+  for (let at = -length / 2 + 4; at <= length / 2 - 4; at += 7) {
+    mullionGeometry.push(new THREE.BoxGeometry(0.42, glassHeight + 0.4, 0.5).translate(width / 2 + 0.2, glassHeight / 2 + 0.7, at));
+  }
+  mullionGeometry.push(new THREE.BoxGeometry(0.5, 0.5, length).translate(width / 2 + 0.2, glassHeight + 0.85, 0));
+  const mullions = new THREE.Mesh(mergeGeometries(mullionGeometry), mats.steel);
+  mullions.name = 'intl_terminal_mullions';
+  for (const geometry of mullionGeometry) geometry.dispose();
+  mullions.position.x = x;
+  cluster.add(mullions);
+  // Roof: a deep fascia and the long barrel vault.
+  const fascia = airportBox(width + 7, 1.1, length + 8, mats.roof);
+  fascia.name = 'intl_terminal_fascia';
+  fascia.position.set(x, height + 0.5, 0);
+  cluster.add(fascia);
+  const roof = intlBarrelRoof(length + 4, width * 0.33, mats.roof);
+  roof.name = 'intl_roof';
+  roof.position.set(x, height + 0.7, 0);
+  cluster.add(roof);
+  // Glazed half-round gables close the vault ends, so the roof does not read
+  // as a grey pipe with a flat cap.
+  for (const end of [-1, 1]) {
+    const gable = new THREE.Mesh(new THREE.CircleGeometry(width * 0.33 - 0.12, 24, 0, Math.PI), mats.glass);
+    gable.name = 'intl_roof_gable';
+    gable.position.set(x, height + 0.7, end * (length / 2 + 1.96));
+    gable.rotation.y = end < 0 ? Math.PI : 0;
+    cluster.add(gable);
+  }
+  // Canopy over the apron side, carried on slim columns.
+  const canopy = airportBox(9, 0.45, length + 2, mats.roof);
+  canopy.name = 'intl_terminal_canopy';
+  canopy.position.set(x + width / 2 + 4.2, glassHeight + 1.7, 0);
+  cluster.add(canopy);
+  const columns = [];
+  for (let at = -length / 2 + 8; at <= length / 2 - 8; at += 24) {
+    columns.push(new THREE.CylinderGeometry(0.3, 0.3, glassHeight + 1.7, 8).translate(width / 2 + 8, (glassHeight + 1.7) / 2, at));
+  }
+  const columnMesh = new THREE.Mesh(mergeGeometries(columns), mats.steel);
+  columnMesh.name = 'intl_terminal_columns';
+  for (const geometry of columns) geometry.dispose();
+  columnMesh.position.x = x;
+  cluster.add(columnMesh);
+  // Gates, piers and jet bridges.
+  if (spec.style === 'barcelona') {
+    for (let i = 0; i < 6; i++) {
+      const z = (i - 2.5) * 30;
+      const pier = airportBox(26, 7.5, 10, mats.wall);
+      pier.name = 'intl_pier';
+      pier.position.set(x + 27, 3.75, z);
+      cluster.add(pier);
+      solids.push(pier);
+      const pierGlass = new THREE.Mesh(new THREE.PlaneGeometry(8.5, 4.4), glassMaterial);
+      pierGlass.position.set(x + 40.05, 4.2, z);
+      pierGlass.rotation.y = Math.PI / 2;
+      cluster.add(pierGlass);
+      addJetBridge(cluster, mats, x + 40, z, 16);
+    }
+  } else if (spec.style === 'shanghai') {
+    for (const z of [-48, 48]) {
+      const pier = airportBox(34, 9, 15, mats.wall);
+      pier.name = 'intl_pier';
+      pier.position.set(x + 36, 4.5, z);
+      cluster.add(pier);
+      solids.push(pier);
+      addJetBridge(cluster, mats, x + 54, z - 3, 15);
+      addJetBridge(cluster, mats, x + 54, z + 4, 15);
+    }
+  } else {
+    for (const z of [-34, 4, 42]) {
+      addJetBridge(cluster, mats, x + width / 2 + 1, z, 18);
+    }
+  }
+  // Rooftop plant and skylights break the silhouette from the air.
+  for (const at of [-length * 0.3, 0, length * 0.3]) {
+    const plant = airportBox(6, 1.6, 8, mats.steel);
+    plant.position.set(x + width * 0.1, height + 3.4, at);
+    cluster.add(plant);
+  }
+  return cluster;
+}
+function buildAirportControlTower(mats, detail, solids, x, z, towerHeight = 36, index = 0) {
+  const pad = airportBox(20, 0.3, 20, mats.apron);
+  pad.name = 'intl_tower_pad';
+  pad.position.set(x, 0.06, z);
+  detail.add(pad);
+  const plinth = airportBox(12, 2.4, 12, mats.wall);
+  plinth.name = 'intl_tower_base';
+  plinth.position.set(x, 1.35, z);
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 4.8, towerHeight, 18), mats.wall);
+  shaft.name = 'intl_tower';
+  shaft.position.set(x, towerHeight / 2 + 2, z);
+  // Floor bands read at a distance and hide the taper's UV stretch.
+  const bands = [];
+  for (let at = 8; at < towerHeight; at += 8) {
+    bands.push(new THREE.CylinderGeometry(4.7 - at * 0.045, 4.75 - at * 0.045, 0.5, 18).translate(0, at, 0));
+  }
+  const bandMesh = new THREE.Mesh(mergeGeometries(bands), mats.steel);
+  bandMesh.position.set(x, 2, z);
+  for (const geometry of bands) geometry.dispose();
+  const cab = new THREE.Mesh(new THREE.CylinderGeometry(6.6, 5.4, 4.8, 18), mats.glass);
+  cab.name = 'intl_tower_cab';
+  cab.position.set(x, towerHeight + 4.4, z);
+  const cabRibs = [];
+  for (let rib = 0; rib < 18; rib++) {
+    const angle = rib / 18 * Math.PI * 2;
+    cabRibs.push(new THREE.BoxGeometry(0.18, 4.9, 0.18).translate(Math.cos(angle) * 6.3, 0, Math.sin(angle) * 6.3));
+  }
+  const ribMesh = new THREE.Mesh(mergeGeometries(cabRibs), mats.steel);
+  ribMesh.position.set(x, towerHeight + 4.4, z);
+  for (const geometry of cabRibs) geometry.dispose();
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(7.4, 7.4, 0.9, 18), mats.roof);
+  cap.name = 'intl_tower_cap';
+  cap.position.set(x, towerHeight + 7.3, z);
+  const plant = new THREE.Mesh(new THREE.CylinderGeometry(3.2, 3.4, 2.4, 12), mats.steel);
+  plant.position.set(x, towerHeight + 8.9, z);
+  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 9, 6), mats.dark);
+  antenna.position.set(x, towerHeight + 14.5, z);
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.55, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff3344, toneMapped: false }));
+  beacon.name = 'intl_tower_beacon';
+  beacon.position.set(x, towerHeight + 19.2, z);
+  detail.add(plinth, shaft, bandMesh, cab, ribMesh, cap, plant, antenna, beacon);
+  solids.push(plinth, shaft);
+  cityIslandBeacons.push({ light: beacon, phase: index * 1.3 });
+}
+function buildAirportHangar(mats, detail, solids, x, z, width = 58, depth = 44, height = 12, doorSide = -1) {
+  const radius = width / 2;
+  const back = airportBox(width, height, 1, mats.wall);
+  back.position.set(x, height / 2, z - doorSide * depth / 2);
+  const sides = [];
+  for (const side of [-1, 1]) {
+    sides.push(new THREE.BoxGeometry(1, height, depth).translate(side * (width / 2 - 0.5), height / 2, 0));
+  }
+  const sideMesh = new THREE.Mesh(mergeGeometries(sides), mats.wall);
+  sideMesh.position.set(x, 0, z);
+  for (const geometry of sides) geometry.dispose();
+  detail.add(back, sideMesh);
+  solids.push(back, sideMesh);
+  // Arched roof: half a cylinder, axis down the hangar's depth.
+  const roof = new THREE.Mesh(
+    new THREE.CylinderGeometry(radius, radius, depth, 30, 1, true, -Math.PI / 2, Math.PI),
+    mats.roof
+  );
+  roof.name = 'intl_hangar_roof';
+  roof.rotation.x = -Math.PI / 2;
+  roof.position.set(x, height, z);
+  detail.add(roof);
+  // Door frame and the ribbed slats that make it read as a hangar door.
+  const frame = airportBox(width + 2, 1.2, 1.6, mats.steel);
+  frame.position.set(x, height, z + doorSide * (depth / 2 + 0.4));
+  const door = airportBox(width * 0.82, height * 0.86, 0.5, mats.dark);
+  door.position.set(x, height * 0.43, z + doorSide * (depth / 2 + 0.9));
+  detail.add(frame, door);
+  const slats = [];
+  for (let at = 1.2; at < height * 0.86; at += 1.4) {
+    slats.push(new THREE.BoxGeometry(width * 0.82, 0.08, 0.08).translate(0, at, 0));
+  }
+  const slatMesh = new THREE.Mesh(mergeGeometries(slats), mats.steel);
+  slatMesh.position.set(x, 0, z + doorSide * (depth / 2 + 1.18));
+  for (const geometry of slats) geometry.dispose();
+  detail.add(slatMesh);
+}
+function buildAirportFuelFarm(mats, detail, solids, x, z) {
+  const tankMaterial = mats.steel;
+  for (const offset of [0, 16]) {
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 20, 18), tankMaterial);
+    tank.name = 'airport_fuel_tank';
+    tank.rotation.x = Math.PI / 2;
+    tank.position.set(x + offset, 3.4, z);
+    detail.add(tank);
+    solids.push(tank);
+    for (const at of [-6, 0, 6]) {
+      const saddle = airportBox(4.6, 1.4, 1.4, mats.dark);
+      saddle.position.set(x + offset, 0.7, z + at);
+      detail.add(saddle);
+    }
+  }
+  const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 30, 8), mats.steel);
+  pipe.rotation.z = Math.PI / 2;
+  pipe.position.set(x + 8, 1.2, z + 10);
+  detail.add(pipe);
+  const pump = airportBox(2.4, 1.8, 2.4, mats.wall);
+  pump.position.set(x + 8, 0.9, z + 13);
+  detail.add(pump);
+}
+// A parked airliner gives the apron scale. All one merged vertex-coloured mesh,
+// like the distant traffic proxies, so it costs a single draw call.
+function createStaticAirliner(paint = 0xeef2f4) {
+  const white = new THREE.Color(paint);
+  const glass = new THREE.Color(0x1b2830);
+  const metal = new THREE.Color(0xa8b0b4);
+  const dark = new THREE.Color(0x2a3034);
+  const parts = [];
+  const addPart = (geometry, tint, x = 0, y = 0, z = 0) => {
+    const part = geometry.index ? geometry.toNonIndexed() : geometry;
+    if (part !== geometry) geometry.dispose();
+    part.translate(x, y, z);
+    const count = part.getAttribute('position').count;
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      colors[i * 3] = tint.r; colors[i * 3 + 1] = tint.g; colors[i * 3 + 2] = tint.b;
+    }
+    part.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    if (!part.getAttribute('normal')) part.computeVertexNormals();
+    for (const name of Object.keys(part.attributes)) {
+      if (name !== 'position' && name !== 'normal' && name !== 'color') part.deleteAttribute(name);
+    }
+    part.clearGroups();
+    parts.push(part);
+  };
+  const body = new THREE.CylinderGeometry(2.05, 2.05, 27, 18);
+  body.rotateX(Math.PI / 2);
+  addPart(body, white, 0, 4.2, 0);
+  const nose = new THREE.ConeGeometry(2.05, 6, 18);
+  nose.rotateX(Math.PI / 2);
+  addPart(nose, white, 0, 4.2, 16.5);
+  const tail = new THREE.ConeGeometry(2.05, 7.5, 18);
+  tail.rotateX(-Math.PI / 2);
+  addPart(tail, white, 0, 4.2, -17.2);
+  for (const side of [-1, 1]) {
+    // A swept, tapering wing planform: an extruded shape beats a box for the
+    // silhouette that tells an airliner apart from a white slab on the apron.
+    const wingShape = new THREE.Shape();
+    wingShape.moveTo(0, -3.1);
+    wingShape.lineTo(0, 3.7);
+    wingShape.lineTo(15.4, 3.4);
+    wingShape.lineTo(15.4, 0.7);
+    wingShape.closePath();
+    const wing = new THREE.ExtrudeGeometry(wingShape, { depth: 0.34, bevelEnabled: false });
+    wing.rotateX(-Math.PI / 2);
+    if (side < 0) wing.scale(-1, 1, 1);
+    wing.computeVertexNormals();
+    addPart(wing, white, side * 2.0, 3.5, 0.6);
+    addPart(new THREE.BoxGeometry(0.1, 0.26, 18), glass, side * 2.04, 4.75, 0);
+    const engine = new THREE.CylinderGeometry(1.15, 1.15, 5.2, 12);
+    engine.rotateX(Math.PI / 2);
+    addPart(engine, white, side * 7.4, 2.5, 1.6);
+    const intake = new THREE.CylinderGeometry(1.0, 1.0, 0.4, 12);
+    intake.rotateX(Math.PI / 2);
+    addPart(intake, dark, side * 7.4, 2.5, 4.3);
+    const mainWheel = new THREE.CylinderGeometry(0.72, 0.72, 0.42, 10);
+    mainWheel.rotateZ(Math.PI / 2);
+    addPart(mainWheel, dark, side * 3.0, 0.72, 0.6);
+    const noseWheel = new THREE.CylinderGeometry(0.52, 0.52, 0.36, 10);
+    noseWheel.rotateZ(Math.PI / 2);
+    addPart(noseWheel, dark, side * 1.1, 0.52, 10.0);
+  }
+  const finShape = new THREE.Shape();
+  finShape.moveTo(-2.6, 0);
+  finShape.lineTo(1.7, 0);
+  finShape.lineTo(0.7, 6.2);
+  finShape.lineTo(-1.7, 6.2);
+  finShape.closePath();
+  const fin = new THREE.ExtrudeGeometry(finShape, { depth: 0.46, bevelEnabled: false });
+  fin.rotateY(Math.PI / 2);
+  addPart(fin, white, -0.23, 4.6, -15.2);
+  const tailShape = new THREE.Shape();
+  tailShape.moveTo(0, -1.8);
+  tailShape.lineTo(0, 1.8);
+  tailShape.lineTo(7.4, 1.4);
+  tailShape.lineTo(7.4, 0.2);
+  tailShape.closePath();
+  const tailplane = new THREE.ExtrudeGeometry(tailShape, { depth: 0.3, bevelEnabled: false });
+  tailplane.rotateX(-Math.PI / 2);
+  addPart(tailplane, white, -7.4, 4.5, -15.6);
+  addPart(tailplane.clone().scale(-1, 1, 1), white, 7.4, 4.5, -15.6);
+  addPart(new THREE.CylinderGeometry(0.5, 0.5, 4.6, 8), metal, 0, 1.2, 10.0);
+  const merged = mergeGeometries(parts, false);
+  for (const part of parts) part.dispose();
+  const mesh = new THREE.Mesh(merged || new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.46, metalness: 0.28, side: THREE.DoubleSide
+  }));
+  mesh.name = 'parked_airliner';
+  mesh.rotation.y = Math.PI;
+  // Contact shadow: with shadows off on medium quality this is what keeps the
+  // airliner sitting on the apron instead of floating over it.
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(30, 38), vehicleShadowMaterial);
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.22;
+  shadow.renderOrder = 1;
+  mesh.add(shadow);
+  return mesh;
 }
 function buildCityInternationalAirport(spec, index) {
   const topY = CITY_SEA_LEVEL + 2.6;
@@ -6820,7 +8877,9 @@ function buildCityInternationalAirport(spec, index) {
   group.add(land);
   const runway = airportBox(W, 0.5, L, mats.asphalt);
   runway.name = 'intl_runway';
-  runway.position.y = -0.25;
+  // Sit 10 cm proud of the grass: coplanar surfaces z-fight badly at the range
+  // an airliner sees them, and a runway is a raised slab of pavement anyway.
+  runway.position.y = -0.15;
   runway.userData.cityGroundSurface = true;
   group.add(runway);
   const paint = new THREE.Mesh(
@@ -6832,30 +8891,31 @@ function buildCityInternationalAirport(spec, index) {
   );
   paint.name = 'intl_runway_paint';
   paint.rotation.x = -Math.PI / 2;
-  paint.position.y = 0.02;
+  paint.position.y = 0.12;
   group.add(paint);
   const taxi = airportBox(18, 0.4, L * 0.74, mats.apron);
   taxi.name = 'intl_taxiway';
-  taxi.position.set(-(runEdge + 14), -0.2, 0);
+  taxi.position.set(-(runEdge + 14), -0.1, 0);
   taxi.userData.cityGroundSurface = true;
   group.add(taxi);
   const grounds = [land, runway, taxi];
   for (const z of [-L * 0.3, 0, L * 0.3]) {
     const link = airportBox(24, 0.4, 18, mats.apron);
     link.name = 'intl_taxi_link';
-    link.position.set(-(runEdge + 12), -0.2, z);
+    link.position.set(-(runEdge + 12), -0.1, z);
     link.userData.cityGroundSurface = true;
     group.add(link);
     grounds.push(link);
   }
   const apron = airportBox(66, 0.45, L * 0.64, mats.apron);
   apron.name = 'intl_apron';
-  apron.position.set(-(runEdge + 50), -0.22, 0);
+  apron.position.set(-(runEdge + 50), -0.1, 0);
   apron.userData.cityGroundSurface = true;
   group.add(apron);
   grounds.push(apron);
 
-  // Terminal: one silhouette per airport, long axis down the runway.
+  // Terminal: a real hall with a glazed curtain wall, canopy, barrel vault
+  // and gates, one silhouette per airport, long axis down the runway.
   let terminalLength, terminalWidth, terminalHeight;
   if (spec.style === 'barcelona') {
     terminalLength = 190; terminalWidth = 32; terminalHeight = 12;
@@ -6864,85 +8924,107 @@ function buildCityInternationalAirport(spec, index) {
   } else {
     terminalLength = 132; terminalWidth = 34; terminalHeight = 12;
   }
-  const hall = airportBox(terminalWidth, terminalHeight, terminalLength, mats.wall);
-  hall.name = 'intl_terminal';
-  hall.position.set(terminalX, terminalHeight / 2, 0);
-  detail.add(hall);
-  solids.push(hall);
-  const glass = airportBox(terminalWidth + 0.5, terminalHeight * 0.46, terminalLength - 4, mats.glass);
-  glass.name = 'intl_terminal_glass';
-  glass.position.set(terminalX, terminalHeight * 0.6, 0);
-  glass.castShadow = false;
-  detail.add(glass);
-  if (spec.style === 'calgary') {
-    const roof = intlBarrelRoof(terminalLength + 4, 9.4, mats.roof);
-    roof.name = 'intl_roof';
-    roof.position.set(terminalX, terminalHeight, 0);
-    detail.add(roof);
-  } else if (spec.style === 'shanghai') {
-    const roof = intlBarrelRoof(terminalLength + 6, 12.5, mats.roof);
-    roof.name = 'intl_roof';
-    roof.position.set(terminalX, terminalHeight, 0);
-    detail.add(roof);
-    const pierCount = 2;
-    for (let i = 0; i < pierCount; i++) {
-      const z = (i - (pierCount - 1) / 2) * 96;
-      const pier = airportBox(30, 9, 16, mats.wall);
-      pier.name = 'intl_pier';
-      pier.position.set(terminalX + 30, 4.5, z);
-      detail.add(pier);
-      solids.push(pier);
-    }
-  } else {
-    const cap = airportBox(terminalWidth + 5, 0.8, terminalLength + 6, mats.roof);
-    cap.name = 'intl_roof';
-    cap.position.set(terminalX, terminalHeight + 0.4, 0);
-    detail.add(cap);
-    // Barcelona's finger piers, each with a jet bridge out over the apron.
-    for (let i = 0; i < 6; i++) {
-      const z = (i - 2.5) * 30;
-      const pier = airportBox(24, 8, 11, mats.wall);
-      pier.name = 'intl_pier';
-      pier.position.set(terminalX + 26, 4, z);
-      detail.add(pier);
-      solids.push(pier);
-      const bridge = airportBox(16, 2.6, 3, mats.steel);
-      bridge.name = 'intl_jet_bridge';
-      bridge.position.set(terminalX + 46, 4.6, z);
-      detail.add(bridge);
+  const terminalCluster = buildAirportTerminal(spec, detail, mats, solids, terminalX, terminalLength, terminalWidth, terminalHeight);
+  // Painted apron: stand lead-in lines and stop bars for the gates.
+  const apronPaint = new THREE.MeshBasicMaterial({ color: 0xe3c44f, toneMapped: false });
+  const paintParts = [];
+  for (const gateZ of (spec.style === 'barcelona' ? [-90, -60, -30, 0, 30, 60, 90] : [-34, 4, 42])) {
+    paintParts.push(new THREE.BoxGeometry(0.45, 0.04, 46).translate(-(runEdge + 45), 0.03, gateZ));
+    paintParts.push(new THREE.BoxGeometry(20, 0.04, 0.45).translate(-(runEdge + 54), 0.03, gateZ + 22));
+  }
+  const apronLines = new THREE.Mesh(mergeGeometries(paintParts), apronPaint);
+  apronLines.name = 'intl_apron_lines';
+  for (const geometry of paintParts) geometry.dispose();
+  detail.add(apronLines);
+  // Parked airliners give the apron its real scale.
+  for (let i = 0; i < (spec.style === 'calgary' ? 1 : 2); i++) {
+    const airliner = createStaticAirliner(i ? 0xe6ecef : 0xf1f3f4);
+    airliner.position.set(-(runEdge + 52), 0, i ? 84 : -84);
+    detail.add(airliner);
+  }
+  // Approach lighting, taxiway edge and centreline lights.
+  const approachLights = [];
+  for (const end of [-1, 1]) {
+    for (let row = 0; row < 5; row++) {
+      for (const offset of [-2.4, 0, 2.4]) {
+        approachLights.push([offset, 0.5, end * (L / 2 + 24 + row * 9)]);
+      }
     }
   }
+  addAirportLights(group, approachLights, 0xfff0c8, 0.32);
+  const taxiEdgeLights = [];
+  for (let along = -L * 0.36; along <= L * 0.36; along += 13) {
+    taxiEdgeLights.push([-(runEdge + 6), 0.36, along], [-(runEdge + 22), 0.36, along]);
+  }
+  addAirportLights(group, taxiEdgeLights, 0x3b7bff, 0.19);
+  const taxiCentreLights = [];
+  for (let along = -L * 0.34; along <= L * 0.34; along += 10) {
+    taxiCentreLights.push([-(runEdge + 14), 0.3, along]);
+  }
+  addAirportLights(group, taxiCentreLights, 0x35e07a, 0.17);
+  // Landside: a car park, its access road and lamp masts. Without them the
+  // reclaimed plateau reads as a green rectangle with a runway on it.
+  const carPark = airportBox(40, 0.4, 116, mats.apron);
+  carPark.name = 'intl_car_park';
+  carPark.position.set(terminalX - 30, -0.1, 0);
+  carPark.userData.cityGroundSurface = true;
+  group.add(carPark);
+  grounds.push(carPark);
+  const lotPaint = [];
+  for (let row = -5; row <= 5; row++) {
+    for (let bay = 0; bay < 2; bay++) {
+      lotPaint.push(new THREE.BoxGeometry(16, 0.03, 0.14).translate(terminalX - 30 + (bay ? 10 : -10), 0.03, row * 9.5));
+    }
+  }
+  const lotLines = new THREE.Mesh(mergeGeometries(lotPaint), new THREE.MeshBasicMaterial({ color: 0xe6e8e6, toneMapped: false }));
+  lotLines.name = 'intl_car_park_lines';
+  for (const geometry of lotPaint) geometry.dispose();
+  detail.add(lotLines);
+  const accessRoad = airportBox(10, 0.34, 150, mats.asphalt);
+  accessRoad.name = 'intl_access_road';
+  accessRoad.position.set(terminalX - 48, -0.08, 0);
+  accessRoad.userData.cityGroundSurface = true;
+  group.add(accessRoad);
+  grounds.push(accessRoad);
+  const lampMasts = [];
+  for (const lotZ of [-46, 0, 46]) {
+    lampMasts.push(new THREE.CylinderGeometry(0.24, 0.34, 9, 8).translate(terminalX - 48, 4.5, lotZ));
+    lampMasts.push(new THREE.BoxGeometry(1.8, 0.28, 0.6).translate(terminalX - 47.2, 9, lotZ));
+  }
+  const lampMesh = new THREE.Mesh(mergeGeometries(lampMasts), mats.steel);
+  lampMesh.name = 'intl_car_park_lamps';
+  for (const geometry of lampMasts) geometry.dispose();
+  detail.add(lampMesh);
+  addAirportLights(detail, [[terminalX - 47.1, 8.9, -46], [terminalX - 47.1, 8.9, 0], [terminalX - 47.1, 8.9, 46]], 0xfff3cf, 0.3);
+  // A low perimeter fence breaks the hard edge of the plateau.
+  const fencePosts = [];
+  const fenceRails = [];
+  const fenceX = halfWidth - 5, fenceZ = halfLength - 5;
+  for (let along = -fenceZ; along <= fenceZ; along += 16) {
+    fencePosts.push(new THREE.BoxGeometry(0.16, 2.2, 0.16).translate(-fenceX, 1.1, along));
+    fencePosts.push(new THREE.BoxGeometry(0.16, 2.2, 0.16).translate(fenceX, 1.1, along));
+  }
+  for (let along = -fenceX; along <= fenceX; along += 16) {
+    fencePosts.push(new THREE.BoxGeometry(0.16, 2.2, 0.16).translate(along, 1.1, -fenceZ));
+    fencePosts.push(new THREE.BoxGeometry(0.16, 2.2, 0.16).translate(along, 1.1, fenceZ));
+  }
+  for (const height of [0.7, 1.9]) {
+    fenceRails.push(new THREE.BoxGeometry(0.08, 0.08, fenceZ * 2).translate(-fenceX, height, 0));
+    fenceRails.push(new THREE.BoxGeometry(0.08, 0.08, fenceZ * 2).translate(fenceX, height, 0));
+    fenceRails.push(new THREE.BoxGeometry(fenceX * 2, 0.08, 0.08).translate(0, height, -fenceZ));
+    fenceRails.push(new THREE.BoxGeometry(fenceX * 2, 0.08, 0.08).translate(0, height, fenceZ));
+  }
+  const fence = new THREE.Mesh(mergeGeometries([...fencePosts, ...fenceRails]), mats.steel);
+  fence.name = 'intl_perimeter_fence';
+  for (const geometry of [...fencePosts, ...fenceRails]) geometry.dispose();
+  detail.add(fence);
   // Control tower, back from the terminal end.
   const towerZ = -halfLength + 62;
   const towerX = terminalX - 24;
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 4.8, 30, 12), mats.wall);
-  shaft.name = 'intl_tower';
-  shaft.position.set(towerX, 15, towerZ);
-  const cab = new THREE.Mesh(new THREE.CylinderGeometry(7.2, 6, 5.2, 12), mats.glass);
-  cab.name = 'intl_tower_cab';
-  cab.position.set(towerX, 32.6, towerZ);
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(7.8, 7.8, 0.8, 12), mats.roof);
-  cap.name = 'intl_tower_cap';
-  cap.position.set(towerX, 35.6, towerZ);
-  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 7, 6), mats.dark);
-  antenna.name = 'intl_tower_antenna';
-  antenna.position.set(towerX, 39.5, towerZ);
-  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.5, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff3344, toneMapped: false }));
-  beacon.name = 'intl_tower_beacon';
-  beacon.position.set(towerX, 43.4, towerZ);
-  detail.add(shaft, cab, cap, antenna, beacon);
-  solids.push(shaft, cab);
-  cityIslandBeacons.push({ light: beacon, phase: index * 1.3 });
+  buildAirportControlTower(mats, detail, solids, towerX, towerZ, 36, index);
   // Hangar and fuel farm opposite the terminal end.
-  const hangar = airportBox(58, 13, 42, mats.wall);
-  hangar.name = 'intl_hangar';
-  hangar.position.set(terminalX - 6, 6.5, halfLength - 92);
-  detail.add(hangar);
-  solids.push(hangar);
-  const hangarRoof = airportBox(62, 1, 46, mats.roof);
-  hangarRoof.name = 'intl_hangar_roof';
-  hangarRoof.position.set(terminalX - 6, 13.4, halfLength - 92);
-  detail.add(hangarRoof);
+  buildAirportHangar(mats, detail, solids, terminalX - 6, halfLength - 92, 58, 44, 13);
+  buildAirportFuelFarm(mats, detail, solids, terminalX - 38, halfLength - 138);
   // Name board facing the runway.
   const sign = new THREE.Mesh(
     new THREE.PlaneGeometry(26, 6.5),
@@ -6970,11 +9052,8 @@ function buildCityInternationalAirport(spec, index) {
   const sockPole = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 7, 6), mats.dark);
   sockPole.name = 'intl_windsock_pole';
   sockPole.position.set(-(runEdge + 6), 3.5, L / 2 - 12);
-  const sock = new THREE.Mesh(new THREE.ConeGeometry(0.6, 2.2, 8), material(0xf07a2a, 0.7, 0.05));
-  sock.name = 'intl_windsock';
-  sock.position.set(-(runEdge + 5), 6.7, L / 2 - 12);
-  sock.rotation.z = -Math.PI / 2;
-  detail.add(sockPole, sock);
+  detail.add(sockPole);
+  makeWindsock(detail, sockPole.position.x, sockPole.position.y + 3.4, sockPole.position.z, material(0xf07a2a, 0.7, 0.05), spec.heading);
 
   cityRoot.add(group);
   group.updateWorldMatrix(true, true);
@@ -6987,86 +9066,13 @@ function buildCityInternationalAirport(spec, index) {
     halfWidth, halfLength
   };
   cityLandingSites.push(site);
-  cityIntlAirports.push({
+  const airport = {
     ...spec, index, topY, group, detail, site, halfWidth, halfLength,
-    terminalX, terminalLength, terminalWidth
-  });
+    terminalX, terminalLength, terminalWidth, terminalCluster
+  };
+  cityIntlAirports.push(airport);
+  mountSuppliedAirportModel(airport);
   return group;
-}
-// The download pages for the real Calgary, Barcelona and Hongqiao models gate
-// their files behind an account, so the buildings above are stand-ins. Drop an
-// exported glTF at assets/airports/<slug>.glb and it replaces the stand-in:
-// surrounding city is cropped away and the airport is scaled onto the apron.
-const INTL_MODEL_FILES = {
-  'CALGARY YYC': './assets/airports/calgary.glb',
-  'BARCELONA BCN': './assets/airports/barcelona.glb',
-  'SHANGHAI SHA': './assets/airports/shanghai.glb'
-};
-function cropAirportModel(model) {
-  model.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(model);
-  if (bounds.isEmpty()) return null;
-  const size = bounds.getSize(new THREE.Vector3());
-  const center = bounds.getCenter(new THREE.Vector3());
-  const keep = [];
-  const drop = [];
-  model.traverse((object) => {
-    if (!object.isMesh) return;
-    const box = new THREE.Box3().setFromObject(object);
-    if (box.isEmpty()) return;
-    const meshCenter = box.getCenter(new THREE.Vector3());
-    const nearTerminal = Math.abs(meshCenter.x - center.x) <= size.x * 0.34
-      && Math.abs(meshCenter.z - center.z) <= size.z * 0.34;
-    (nearTerminal ? keep : drop).push(object);
-  });
-  // A model with no outlying meshes is already just the airport.
-  if (!keep.length) return model;
-  for (const object of drop) object.removeFromParent();
-  return model;
-}
-function placeIntlAirportModel(airport, model) {
-  const cropped = cropAirportModel(model);
-  if (!cropped) return;
-  cropped.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(cropped);
-  const size = bounds.getSize(new THREE.Vector3());
-  const horizontal = Math.max(size.x, size.z);
-  if (!Number.isFinite(horizontal) || horizontal < 0.01) return;
-  const scale = (airport.terminalLength * 1.35) / horizontal;
-  cropped.scale.setScalar(scale);
-  cropped.rotation.y = airport.heading + (size.x >= size.z ? Math.PI / 2 : 0);
-  cropped.updateMatrixWorld(true);
-  const placed = new THREE.Box3().setFromObject(cropped);
-  const centre = placed.getCenter(new THREE.Vector3());
-  const h = airport.heading;
-  const terminalWorldX = airport.x + Math.cos(h) * airport.terminalX;
-  const terminalWorldZ = airport.z - Math.sin(h) * airport.terminalX;
-  cropped.position.set(
-    cropped.position.x + terminalWorldX - centre.x,
-    cropped.position.y + airport.topY - placed.min.y,
-    cropped.position.z + terminalWorldZ - centre.z
-  );
-  cropped.traverse((object) => {
-    if (object.isLight || object.isCamera) object.visible = false;
-    if (!object.isMesh) return;
-    object.castShadow = false;
-    object.receiveShadow = GRAPHICS_QUALITY_PRESETS[graphicsQuality].shadowMapSize > 0;
-    object.userData.graphicsShadowReceiver = true;
-  });
-  cityRoot.add(cropped);
-  airport.detail.visible = false;
-  airport.model = cropped;
-  console.info('Using the supplied airport model for', airport.name);
-}
-function loadIntlAirportModels() {
-  for (const airport of cityIntlAirports) {
-    const url = INTL_MODEL_FILES[airport.name];
-    if (!url) continue;
-    gltfLoader.load(url, (gltf) => {
-      try { placeIntlAirportModel(airport, gltf.scene); }
-      catch (error) { console.warn('Airport model could not be placed:', airport.name, error); }
-    }, undefined, () => {});
-  }
 }
 function buildCityInternationalAirports() {
   if (cityIntlAirports.length) return;
@@ -7076,7 +9082,6 @@ function buildCityInternationalAirports() {
   }
   cityGroundHeightCache.clear();
   indexCityWallBoxes();
-  loadIntlAirportModels();
   console.info('Built international airports:', cityIntlAirports.map((airport) => airport.name));
 }
 function registerCityAirportSite() {
@@ -7130,9 +9135,9 @@ function airportBox(width, height, depth, boxMaterial) {
   return new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), boxMaterial);
 }
 function airportDeckMeshes(group) {
-  const asphaltDeck = new THREE.MeshStandardMaterial({ map: asphalt, roughness: 0.96, metalness: 0.02 });
-  const taxiDeck = material(0x353a40, 0.95, 0.02);
-  const apronDeck = material(0x757b82, 0.9, 0.02);
+  const asphaltDeck = new THREE.MeshStandardMaterial({ map: tiledTexture(asphalt, 1, 4), normalMap: tiledTexture(asphaltNormalTexture, 1, 4), roughness: 0.96, metalness: 0.02 });
+  const taxiDeck = new THREE.MeshStandardMaterial({ color: 0x3d4248, map: tiledTexture(asphalt, 1, 1), normalMap: asphaltNormalTexture, roughness: 0.95 });
+  const apronDeck = new THREE.MeshStandardMaterial({ color: 0xaeb2b3, map: tiledTexture(concreteTexture, 4, 4), normalMap: tiledTexture(concreteNormalTexture, 4, 4), roughness: 0.9, metalness: 0.02 });
   const pieces = [
     ['airport_runway', CITY_AIRPORT_WIDTH, CITY_AIRPORT_LENGTH, 0, CITY_AIRPORT_LENGTH / 2, asphaltDeck],
     ['airport_taxiway', 14, 34, -24, 15, taxiDeck],
@@ -7230,21 +9235,45 @@ function buildCityAirport() {
   shoulder.position.set(-60, -0.19, 132);
   group.add(shoulder);
 
-  const wallMaterial = material(0xb9b7ad, 0.86, 0.04);
+  const wallMaterial = new THREE.MeshStandardMaterial({ color: 0xccc9be, map: tiledTexture(concreteTexture, 5, 2), normalMap: tiledTexture(concreteNormalTexture, 5, 2), roughness: 0.82, metalness: 0.04 });
   const trimMaterial = material(0x30353b, 0.62, 0.22);
-  const roofMaterial = material(0x565c62, 0.9, 0.05);
-  const glassMaterial = material(0x86b9ce, 0.12, 0.4, { transparent: true, opacity: 0.62, roughness: 0.08 });
+  const roofMaterial = new THREE.MeshStandardMaterial({ color: 0x9aa1a6, map: tiledTexture(metalRoofTexture, 4, 4), roughness: 0.55, metalness: 0.42 });
+  const glassMaterial = new THREE.MeshStandardMaterial({ map: tiledTexture(facadeTexture, 3, 0.7), roughness: 0.14, metalness: 0.4 });
   const solids = [];
+  const airportMats = { wall: wallMaterial, steel: material(0x8d959c, 0.42, 0.55), glass: glassMaterial, roof: roofMaterial, dark: trimMaterial };
 
   const terminal = airportBox(40, 11, 36, wallMaterial);
   terminal.name = 'airport_terminal';
   terminal.position.set(-120, 5.5, 14);
-  const terminalGlass = airportBox(0.5, 4, 30, glassMaterial);
-  terminalGlass.name = 'airport_terminal_glass';
-  terminalGlass.position.set(-99.8, 6.2, 14);
-  const terminalRoof = airportBox(42, 0.8, 38, roofMaterial);
+  const terminalGlass = new THREE.Mesh(new THREE.PlaneGeometry(34, 5.8), glassMaterial);
+  terminalGlass.name = 'airport_terminal_glazing';
+  terminalGlass.rotation.y = Math.PI / 2;
+  terminalGlass.position.set(-99.85, 4.4, 14);
+  const terminalMullions = [];
+  for (let at = -15; at <= 15; at += 5) {
+    terminalMullions.push(new THREE.BoxGeometry(0.36, 6.2, 0.36).translate(0, 3.1, at));
+  }
+  const terminalRibs = new THREE.Mesh(mergeGeometries(terminalMullions), trimMaterial);
+  terminalRibs.position.set(-99.7, 1.2, 14);
+  for (const geometry of terminalMullions) geometry.dispose();
+  const terminalRoof = intlBarrelRoof(38, 5.8, roofMaterial);
   terminalRoof.name = 'airport_terminal_roof';
-  terminalRoof.position.set(-120, 11.4, 14);
+  terminalRoof.position.set(-120, 11, 14);
+  for (const end of [-1, 1]) {
+    const gable = new THREE.Mesh(new THREE.CircleGeometry(5.7, 24, 0, Math.PI), glassMaterial);
+    gable.position.set(-120, 11, 14 + end * 18.96);
+    gable.rotation.y = end < 0 ? Math.PI : 0;
+    group.add(gable);
+  }
+  const terminalCanopy = airportBox(7, 0.42, 38, roofMaterial);
+  terminalCanopy.name = 'airport_terminal_canopy';
+  terminalCanopy.position.set(-96.4, 8.7, 14);
+  const terminalColumns = [];
+  for (const at of [2, 14, 26]) {
+    terminalColumns.push(new THREE.CylinderGeometry(0.24, 0.24, 8.4, 8).translate(-93.4, 4.2, at));
+  }
+  const terminalColumnMesh = new THREE.Mesh(mergeGeometries(terminalColumns), trimMaterial);
+  for (const geometry of terminalColumns) geometry.dispose();
   const sign = new THREE.Mesh(
     new THREE.PlaneGeometry(14, 3),
     new THREE.MeshBasicMaterial({ map: makeSignTexture('CITY AIRPORT', '#0c1a26', '#9fe8ff'), toneMapped: false })
@@ -7252,59 +9281,18 @@ function buildCityAirport() {
   sign.name = 'airport_sign';
   sign.position.set(-99.65, 9.6, 14);
   sign.rotation.y = Math.PI / 2;
-  group.add(terminal, terminalGlass, terminalRoof, sign);
+  group.add(terminal, terminalGlass, terminalRibs, terminalRoof, terminalCanopy, terminalColumnMesh, sign);
   solids.push(terminal);
 
-  const hangar = airportBox(40, 12, 34, wallMaterial);
-  hangar.name = 'airport_hangar';
-  hangar.position.set(-76, 6, 79);
-  const hangarDoor = airportBox(26, 9, 0.6, trimMaterial);
-  hangarDoor.name = 'airport_hangar_door';
-  hangarDoor.position.set(-76, 4.5, 62.2);
-  const hangarRoof = airportBox(44, 1, 38, roofMaterial);
-  hangarRoof.name = 'airport_hangar_roof';
-  hangarRoof.position.set(-76, 12.5, 79);
-  group.add(hangar, hangarDoor, hangarRoof);
-  solids.push(hangar);
-
-  const towerShaft = airportBox(5, 15, 5, wallMaterial);
-  towerShaft.name = 'airport_tower';
-  towerShaft.position.set(-105.5, 7.5, -29);
-  const towerCab = airportBox(9, 3.4, 9, glassMaterial);
-  towerCab.name = 'airport_tower_cab';
-  towerCab.position.set(-105.5, 16.7, -29);
-  const towerCap = airportBox(10, 0.5, 10, roofMaterial);
-  towerCap.name = 'airport_tower_cap';
-  towerCap.position.set(-105.5, 18.6, -29);
-  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 6, 8), trimMaterial);
-  antenna.name = 'airport_antenna';
-  antenna.position.set(-105.5, 21.8, -29);
-  const beacon = new THREE.Mesh(
-    new THREE.SphereGeometry(0.4, 10, 8),
-    new THREE.MeshBasicMaterial({ color: 0xff3344, toneMapped: false })
-  );
-  beacon.name = 'airport_beacon';
-  beacon.position.set(-105.5, 25, -29);
-  group.add(towerShaft, towerCab, towerCap, antenna, beacon);
-  solids.push(towerShaft, towerCab);
-
-  const tankMaterial = material(0xdfe2e0, 0.7, 0.18);
-  for (const x of [-84, -72]) {
-    const tank = new THREE.Mesh(new THREE.CylinderGeometry(4, 4, 6, 18), tankMaterial);
-    tank.name = 'airport_fuel_tank';
-    tank.position.set(x, 3, -44);
-    group.add(tank);
-    solids.push(tank);
-  }
+  buildAirportHangar(airportMats, group, solids, -76, 79, 40, 34, 12);
+  buildAirportControlTower(airportMats, group, solids, -105.5, -29, 26, 2);
+  buildAirportFuelFarm(airportMats, group, solids, -84, -44);
 
   const windsockPole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 7, 8), trimMaterial);
   windsockPole.name = 'airport_windsock_pole';
   windsockPole.position.set(-22, 3.5, 6);
-  const windsock = new THREE.Mesh(new THREE.ConeGeometry(0.55, 2, 10), material(0xf07a2a, 0.7, 0.05));
-  windsock.name = 'airport_windsock';
-  windsock.position.set(-21.2, 6.6, 6);
-  windsock.rotation.z = -Math.PI / 2;
-  group.add(windsockPole, windsock);
+  group.add(windsockPole);
+  makeWindsock(group, windsockPole.position.x, windsockPole.position.y + 3.35, windsockPole.position.z, material(0xf07a2a, 0.7, 0.05), heading);
   solids.push(windsockPole);
 
   const edgeLights = new THREE.InstancedMesh(
@@ -7324,6 +9312,22 @@ function buildCityAirport() {
   edgeLights.count = lightCount;
   edgeLights.instanceMatrix.needsUpdate = true;
   group.add(edgeLights);
+  // Approach bars at both runway ends and green threshold lights.
+  const approachSpots = [];
+  for (const end of [0, CITY_AIRPORT_LENGTH]) {
+    const direction = end === 0 ? -1 : 1;
+    for (let row = 0; row < 4; row++) {
+      for (const offset of [-3, 0, 3]) {
+        approachSpots.push([offset, 0.5, end + direction * (10 + row * 9)]);
+      }
+    }
+  }
+  addAirportLights(group, approachSpots, 0xfff0c8, 0.28);
+  const thresholdSpots = [];
+  for (const z of [3, CITY_AIRPORT_LENGTH - 3]) {
+    for (const x of [-16.8, 16.8]) thresholdSpots.push([x, 0.4, z]);
+  }
+  addAirportLights(group, thresholdSpots, 0x35e07a, 0.24);
 
   cityRoot.add(group);
   group.updateWorldMatrix(true, true);
@@ -7340,7 +9344,10 @@ function buildCityAirport() {
     deckY,
     heading,
     center: { x: start.x + Math.sin(heading) * 140, z: start.z + Math.cos(heading) * 140 },
-    spawn: { x: start.x + Math.sin(heading) * 16, y: deckY + 0.2, z: start.z + Math.cos(heading) * 16, heading }
+    // Park well inside the threshold. At 16 m the chase camera sat inside the
+    // terminal/edge buildings and the aircraft was completely hidden behind a
+    // wall on the opening shot.
+    spawn: { x: start.x + Math.sin(heading) * 62, y: deckY + 0.2, z: start.z + Math.cos(heading) * 62, heading }
   };
   registerCityAirportSite();
   if (cityPlaneRig) {
@@ -7374,6 +9381,515 @@ function buildCityAirport() {
   });
   return cityAirport;
 }
+// --- pilot career ------------------------------------------------------------
+function selectedPlaneSpec() {
+  return PLANES.find((plane) => plane.id === selectedPlane) || PLANES[0];
+}
+function pilotRankForXp(xp) {
+  return 1 + Math.floor(Math.max(0, xp) / PILOT_XP_PER_RANK);
+}
+function pilotRank() { return pilotRankForXp(pilotXp); }
+function pilotRankTitle() {
+  return PILOT_RANKS[Math.min(PILOT_RANKS.length - 1, pilotRank() - 1)] || PILOT_RANKS[0];
+}
+function pilotRankProgress() {
+  return { into: pilotXp % PILOT_XP_PER_RANK, need: PILOT_XP_PER_RANK };
+}
+function savePilotContract() {
+  save('tr-pilot-contract', pilotContract ? JSON.stringify(pilotContract) : 'null');
+}
+function pilotCurrentPosition() {
+  if (cityPlaneRig) return { x: cityPlaneRig.position.x, z: cityPlaneRig.position.z, y: planeAltitude };
+  if (cityAirport) return { x: cityAirport.center.x, z: cityAirport.center.z, y: cityAirport.deckY };
+  return { x: 0, z: 0, y: CITY_SEA_LEVEL };
+}
+// A route leaves from the departure end of the strip, not from wherever the
+// wheels happened to stop. That keeps the first ring ahead of the nose and
+// gives the player room to climb before the course starts.
+function pilotLoadText(contract) {
+  if (!contract) return '';
+  const count = contract.passengers || 0;
+  const singular = contract.unitSingular || (contract.unit === 'CRATES' ? 'CRATE' : contract.unit) || 'PAX';
+  const plural = contract.unitPlural || (contract.unit === 'CRATES' ? 'CRATES' : contract.unit) || 'PAX';
+  return count + ' ' + (count === 1 ? singular : plural);
+}
+// --- dispatcher missions -----------------------------------------------------
+// Three short jobs are always on the board. They are the quick, low-pressure
+// cash/XP loop from Airplane Simulator, alongside the longer paid contracts.
+function savePilotMissions() {
+  save('tr-pilot-missions', JSON.stringify(pilotMissions));
+}
+function pilotMissionProgressText(mission) {
+  if (mission.type === 'landing') return mission.progress >= mission.target ? 'LANDED' : 'NOT LANDED';
+  if (mission.type === 'smooth') return mission.progress >= mission.target ? 'SMOOTH TOUCHDOWN' : 'NOT YET';
+  if (mission.type === 'altitude') return Math.round(mission.progress).toLocaleString() + ' / ' + mission.target.toLocaleString() + ' FT';
+  if (mission.type === 'speed') return Math.round(mission.progress) + ' / ' + mission.target + ' KT';
+  if (mission.type === 'distance') return Math.round(mission.progress).toLocaleString() + ' / ' + mission.target.toLocaleString() + ' M';
+  if (mission.type === 'play') {
+    const elapsed = Math.min(mission.target, Math.floor(mission.progress));
+    return Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0') + ' / ' + Math.floor(mission.target / 60) + ':' + String(mission.target % 60).padStart(2, '0');
+  }
+  return Math.min(mission.target, Math.floor(mission.progress)) + ' / ' + mission.target;
+}
+function createPilotMission() {
+  const rank = pilotRank();
+  const islands = cityLandingSites.filter((site) => site.island);
+  const activeTypes = new Set(pilotMissions.map((mission) => mission.type));
+  const options = [];
+  const add = (type, target, label, reward, xp, destination = null) => {
+    if (activeTypes.has(type)) return;
+    options.push({ type, target, label, reward, xp, destination });
+  };
+  add('distance', 2200 + rank * 400, 'FLY ' + (2200 + rank * 400).toLocaleString() + ' M', 170 + rank * 20, 30);
+  add('play', 120, 'FLY FOR 2 MINUTES', 130, 25);
+  add('altitude', 1200 + rank * 200, 'CLIMB TO ' + (1200 + rank * 200).toLocaleString() + ' FT', 160 + rank * 15, 35);
+  add('speed', 95 + rank * 5, 'REACH ' + (95 + rank * 5) + ' KT', 150 + rank * 15, 30);
+  add('contracts', 1, 'COMPLETE A CONTRACT', 300, 55);
+  add('smooth', 1, 'LAND WITH A SMOOTH TOUCHDOWN', 200, 45);
+  if (islands.length) {
+    const current = pilotCurrentPosition();
+    const away = islands.filter((site) => Math.hypot(site.x - current.x, site.z - current.z) > 250);
+    const target = (away.length ? away : islands)[Math.floor(Math.random() * (away.length ? away.length : islands.length))];
+    add('landing', 1, 'LAND AT ' + target.name, 260, 50, target.name);
+  }
+  const pool = options.length ? options : [{ type: 'distance', target: 2000, label: 'FLY 2,000 M', reward: 150, xp: 25, destination: null }];
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  pilotMissionSerial += 1;
+  return {
+    id: 'mission-' + pilotMissionSerial,
+    type: chosen.type,
+    label: chosen.label,
+    target: chosen.target,
+    progress: 0,
+    reward: chosen.reward,
+    xp: chosen.xp,
+    destination: chosen.destination || null
+  };
+}
+function ensurePilotMissions() {
+  if (pilotMissions.length >= PILOT_MISSION_MAX) return;
+  while (pilotMissions.length < PILOT_MISSION_MAX) pilotMissions.push(createPilotMission());
+  savePilotMissions();
+}
+function showMissionToast(text) {
+  const toast = $('mission-toast');
+  if (!toast) return;
+  toast.textContent = text;
+  toast.classList.add('show');
+  window.clearTimeout(showMissionToast.timeout);
+  showMissionToast.timeout = window.setTimeout(() => toast.classList.remove('show'), 4200);
+}
+function completePilotMission(mission) {
+  const index = pilotMissions.indexOf(mission);
+  if (index < 0) return;
+  const beforeRank = pilotRank();
+  awardCredits(mission.reward || 0);
+  pilotXp += Math.max(0, mission.xp || 0);
+  save('tr-pilot-xp', String(pilotXp));
+  const afterRank = pilotRank();
+  const rankUps = Math.max(0, afterRank - beforeRank);
+  if (rankUps > 0) {
+    const bonus = rankUps * 250;
+    credits += bonus;
+    save('tr-credits', credits);
+    refreshWallet();
+  }
+  pilotMissions[index] = createPilotMission();
+  savePilotMissions();
+  unlockAchievement('first-mission', 'FIRST MISSION', 50);
+  refreshPilotMenu();
+  renderPilotMissions();
+  showMissionToast('MISSION COMPLETE · ' + mission.label + ' · +' + (mission.reward || 0) + ' CR · +' + (mission.xp || 0) + ' XP' +
+    (rankUps > 0 ? ' · RANK UP · ' + pilotRankTitle() : ''));
+}
+function advancePilotMission(type, amount = 1, destination = null) {
+  let changed = false;
+  for (const mission of [...pilotMissions]) {
+    if (!mission || mission.type !== type) continue;
+    if (type === 'landing' && destination !== mission.destination) continue;
+    if (type === 'landing') mission.progress = 1;
+    else mission.progress = Math.min(mission.target, (Number(mission.progress) || 0) + amount);
+    if (mission.progress >= mission.target) {
+      completePilotMission(mission);
+      changed = true;
+    }
+  }
+  if (changed) savePilotMissions();
+}
+function updatePilotMissions(dt) {
+  if (!flightModeActive || !pilotMissions.length) return;
+  const altitudeFt = Math.max(0, planeAltitude - (cityAirport?.spawn.y ?? 0)) * 3.28084;
+  const speedKt = flightIas() * 1.94384;
+  const distance = Math.max(0, planeSpeedMps) * dt;
+  for (const mission of [...pilotMissions]) {
+    if (!mission) continue;
+    let value = null;
+    if (mission.type === 'distance') value = (Number(mission.progress) || 0) + distance;
+    else if (mission.type === 'play') value = (Number(mission.progress) || 0) + dt;
+    else if (mission.type === 'altitude') value = Math.max(Number(mission.progress) || 0, altitudeFt);
+    else if (mission.type === 'speed') value = Math.max(Number(mission.progress) || 0, speedKt);
+    if (value === null) continue;
+    mission.progress = Math.min(mission.target, value);
+    if (mission.progress >= mission.target) completePilotMission(mission);
+  }
+  pilotMissionSaveTimer += dt;
+  if (pilotMissionSaveTimer >= PILOT_MISSION_SAVE_INTERVAL) {
+    pilotMissionSaveTimer = 0;
+    savePilotMissions();
+  }
+}
+function renderPilotMissions() {
+  const list = $('mission-page-list');
+  if (!list) return 0;
+  ensurePilotMissions();
+  list.replaceChildren();
+  for (const mission of pilotMissions) {
+    const percent = Math.max(0, Math.min(100, (Number(mission.progress) || 0) / Math.max(1, mission.target) * 100));
+    const row = document.createElement('div');
+    row.className = 'mission-card';
+    row.innerHTML =
+      '<span class="mission-icon">' + (mission.type === 'landing' ? 'LAND' : mission.type === 'contracts' ? 'JOB' : mission.type === 'smooth' ? 'LDG' : mission.type === 'altitude' ? 'ALT' : mission.type === 'speed' ? 'SPD' : mission.type === 'play' ? 'TIME' : 'DIST') + '</span>' +
+      '<div class="mission-copy"><b>' + mission.label + '</b><small>' + pilotMissionProgressText(mission) + ' · +' + mission.reward + ' CR · +' + mission.xp + ' XP</small><div class="mission-bar"><i style="width:' + percent.toFixed(1) + '%"></i></div></div>' +
+      '<span class="mission-reward">◆ ' + mission.reward + '</span>';
+    list.append(row);
+  }
+  return pilotMissions.length;
+}
+// A contract is a destination, a passenger/cargo load and a payout. It is a
+// plain point-to-point leg: nothing to fly through, just a strip to reach and
+// land on.
+function createPilotContract(islands) {
+  const origin = pilotCurrentPosition();
+  // Prefer a genuine cross-island leg. Palm Cay sits only ~500 m off the city
+  // runway; the longer strips give the player a climb, a cruise and a real
+  // approach.
+  const longLegs = islands.filter((site) => Math.hypot(site.x - origin.x, site.z - origin.z) > 620);
+  const eligible = longLegs.length ? longLegs : islands.filter((site) => Math.hypot(site.x - origin.x, site.z - origin.z) > 300);
+  const pool = eligible.length ? eligible : islands;
+  const destination = pool[Math.floor(Math.random() * pool.length)];
+  const distance = Math.hypot(destination.x - origin.x, destination.z - origin.z);
+  const rank = pilotRank();
+  const plane = selectedPlaneSpec();
+  const available = PILOT_CONTRACT_TYPES.filter((type) => (plane.seats || 0) >= type.minSeats && rank >= type.minRank);
+  const poolTypes = available.length ? available : PILOT_CONTRACT_TYPES.filter((type) => type.id === 'passenger');
+  const weighted = [];
+  for (const type of poolTypes) for (let i = 0; i < (type.weight || 1); i++) weighted.push(type);
+  const kind = weighted[Math.floor(Math.random() * weighted.length)];
+  const capacity = kind.unit === 'CRATE' ? kind.maxLoad : Math.min(kind.maxLoad, plane.seats || 1);
+  const maximumPassengers = Math.max(1, capacity);
+  const passengers = kind.id === 'passenger'
+    ? 1 + Math.floor(Math.random() * maximumPassengers)
+    : 2 + Math.floor(Math.random() * Math.max(1, maximumPassengers - 1));
+  const load = kind.unit === 'CRATE' ? passengers : Math.min(passengers, plane.seats || 1);
+  // Dispatch quotes the leg up front; the HUD re-measures it live from the
+  // aircraft to the destination strip.
+  const reward = Math.round((150 + distance * 0.62 + load * 55 + rank * 25) * kind.mult / 10) * 10;
+  const xp = Math.round((55 + distance / 14 + load * 12) * (kind.id === 'government' ? 1.25 : kind.id === 'celebrity' ? 1.15 : 1));
+  return {
+    destination: destination.name,
+    type: kind.id,
+    tone: kind.tone,
+    kind: kind.label,
+    unit: kind.unit,
+    unitPlural: kind.unitPlural,
+    passengers: load,
+    minSeats: kind.minSeats,
+    seats: plane.seats,
+    reward,
+    xp,
+    distance: Math.round(distance),
+    completed: false,
+    payout: 0
+  };
+}
+function pilotContractFitsPlane(contract = pilotContract) {
+  if (!contract) return true;
+  const plane = selectedPlaneSpec();
+  if (contract.unit === 'CRATE') return true;
+  return (plane.seats || 0) >= Math.max(contract.passengers || 0, contract.minSeats || 0);
+}
+function ensurePilotContract(force = false) {
+  const islands = cityLandingSites.filter((site) => site.island);
+  if (!islands.length) return null;
+  const valid = pilotContract && !pilotContract.completed &&
+    islands.some((site) => site.name === pilotContract.destination) &&
+    pilotContractFitsPlane(pilotContract);
+  if (valid && !force) {
+    if (!Number.isFinite(pilotContract.distance)) {
+      pilotContract.distance = Math.round(pilotContractDistance(pilotContract));
+      savePilotContract();
+    }
+    return pilotContract;
+  }
+  pilotContract = createPilotContract(islands);
+  savePilotContract();
+  refreshPilotMenu();
+  return pilotContract;
+}
+function refreshPilotMenu() {
+  if (!pilotContract && cityLandingSites.some((site) => site.island)) ensurePilotContract();
+  const rank = pilotRank();
+  const rankNode = $('menu-rank');
+  if (rankNode) rankNode.textContent = String(rank);
+  const xpNode = $('menu-xp');
+  if (xpNode) xpNode.textContent = pilotXp.toLocaleString();
+  const doneNode = $('menu-contracts');
+  if (doneNode) doneNode.textContent = pilotContractsLabel();
+  const route = $('menu-contract-route');
+  const detail = $('menu-contract-detail');
+  if (route && detail) {
+    if (pilotContract && !pilotContract.completed) {
+      route.textContent = pilotLoadText(pilotContract) + ' → ' + pilotContract.destination;
+      detail.textContent = pilotContract.kind +
+        (pilotContract.minSeats > 1 ? ' · ' + pilotContract.minSeats + '-SEAT MIN' : '') +
+        ' · ' + pilotDistanceLabel(pilotContractDistance(pilotContract)) + ' · ◆ ' + pilotContract.reward.toLocaleString() + ' · ' + pilotContract.xp + ' XP';
+    } else if (pilotContract && pilotContract.completed) {
+      route.textContent = 'CONTRACT PAID · ◆ ' + (pilotContract.payout || 0).toLocaleString();
+      detail.textContent = 'DISPATCH IS PREPARING YOUR NEXT ROUTE';
+    } else {
+      route.textContent = 'ASSIGNING…';
+      detail.textContent = 'CLEARED FOR DISPATCH';
+    }
+  }
+  const hangarRank = $('hangar-rank');
+  if (hangarRank) hangarRank.textContent = String(rank);
+  const hangarXp = $('hangar-xp');
+  if (hangarXp) hangarXp.textContent = pilotXp.toLocaleString();
+  const hangarDone = $('hangar-contracts');
+  if (hangarDone) hangarDone.textContent = pilotContractsLabel();
+  const missionsRank = $('missions-rank');
+  if (missionsRank) missionsRank.textContent = String(rank);
+  const missionsXp = $('missions-xp');
+  if (missionsXp) missionsXp.textContent = pilotXp.toLocaleString();
+  const missionsDone = $('missions-contracts');
+  if (missionsDone) missionsDone.textContent = pilotContractsLabel();
+  const missionsWallet = $('missions-wallet');
+  if (missionsWallet) missionsWallet.textContent = credits.toLocaleString();
+  ensurePilotMissions();
+  renderPilotMissions();
+}
+function pilotContractsLabel() {
+  return pilotCompleted.toLocaleString();
+}
+// The contract is a real flight: a destination strip, a bearing and a landing.
+// These helpers keep the menu and the HUD reading the same numbers from the
+// live world instead of from a pre-baked course of hoops.
+function pilotDestinationSite(contract = pilotContract) {
+  if (!contract) return null;
+  return cityLandingSites.find((site) => site.name === contract.destination) || null;
+}
+function pilotDistanceLabel(meters) {
+  const value = Math.max(0, Number(meters) || 0);
+  return value >= 1000 ? (value / 1000).toFixed(1) + ' KM' : Math.round(value) + ' M';
+}
+function pilotContractDistance(contract = pilotContract) {
+  if (!contract) return 0;
+  const site = pilotDestinationSite(contract);
+  if (site) {
+    const origin = pilotCurrentPosition();
+    return Math.hypot(site.x - origin.x, site.z - origin.z);
+  }
+  return Math.max(0, Number(contract.distance) || 0);
+}
+function completePilotContract(site, landing = {}) {
+  if (!pilotContract || pilotContract.completed || !site || site.name !== pilotContract.destination) return null;
+  // The delivery pays the quoted fee. The only extra is the landing itself: a
+  // greased touchdown earns a bonus, the way a charter rewards a careful
+  // arrival, instead of a bonus for flying through hoops.
+  const quality = landing.quality || 'FIRM';
+  const smooth = quality === 'GREASED' || quality === 'SMOOTH';
+  const landingBonus = quality === 'GREASED' ? 200 : quality === 'SMOOTH' ? 100 : 0;
+  const payout = Math.round(pilotContract.reward + landingBonus);
+  const xpGain = Math.round(pilotContract.xp + (quality === 'GREASED' ? 40 : quality === 'SMOOTH' ? 20 : 0));
+  const previousRank = pilotRankForXp(pilotXp);
+  pilotXp += xpGain;
+  pilotCompleted++;
+  const rankUps = pilotRankForXp(pilotXp) - previousRank;
+  const rankBonus = rankUps * 250;
+  credits += payout + rankBonus;
+  save('tr-credits', credits);
+  save('tr-pilot-xp', String(pilotXp));
+  save('tr-pilot-contracts', String(pilotCompleted));
+  pilotContract.completed = true;
+  pilotContract.payout = payout;
+  pilotContract.landing = quality;
+  advancePilotMission('contracts', 1);
+  pilotContractCooldown = 7;
+  savePilotContract();
+  refreshWallet();
+  unlockAchievement('first-contract', 'FIRST CONTRACT', 100);
+  if (pilotCompleted >= 10) unlockAchievement('ten-contracts', 'AIRLINE REGULAR', 250);
+  if (smooth) unlockAchievement('smooth-landing', 'SMOOTH LANDING', 150);
+  playTone(760, 0.3, 'sine', 0.06);
+  return { payout, xpGain, quality, landingBonus, rankUps };
+}
+function updatePilotRoute(dt) {
+  if (!flightModeActive || !pilotContract?.completed) return;
+  if (pilotContractCooldown > 0) {
+    pilotContractCooldown = Math.max(0, pilotContractCooldown - dt);
+    if (pilotContractCooldown > 0) return;
+  }
+  // Dispatch hands over the next job once the wheels are down, and only then:
+  // it never teleports the aircraft, so the pilot taxis out of the strip they
+  // actually landed on. If the cooldown runs out in the air, the job waits.
+  if (!planeGrounded || !cityWorldReady) return;
+  pilotContract = null;
+  const nextContract = ensurePilotContract(true);
+  if (nextContract) {
+    showCityHint('NEW CONTRACT · ' + pilotLoadText(nextContract) + ' → ' + nextContract.destination + ' · ' + pilotDistanceLabel(pilotContractDistance(nextContract)), 4200);
+  }
+}
+function updatePilotHud() {
+  const fields = flightHudFields;
+  if (!fields.contract || !cityPlaneRig) return;
+  const active = pilotContract && !pilotContract.completed;
+  const completed = pilotContract && pilotContract.completed;
+  if (!active && !completed) {
+    fields.contract.classList.add('hidden');
+    return;
+  }
+  fields.contract.classList.remove('hidden');
+  fields.contract.classList.toggle('complete', !!completed);
+  fields.contract.dataset.tone = completed ? 'done' : (pilotContract.tone || 'blue');
+  setFlightHudText(fields.contractLabel, completed ? 'CONTRACT COMPLETE' : pilotContract.kind + ' · ' + pilotLoadText(pilotContract));
+  setFlightHudText(fields.contractRoute, completed
+    ? 'PAID · ◆ ' + (pilotContract.payout || 0).toLocaleString()
+    : '→ ' + pilotContract.destination);
+  setFlightHudText(fields.contractReward, completed
+    ? 'TOUCHDOWN · ' + (pilotContract.landing || 'FIRM')
+    : '◆ ' + pilotContract.reward.toLocaleString());
+  if (completed) {
+    setFlightHudText(fields.contractNextLabel, 'NEW CONTRACT IN');
+    setFlightHudText(fields.contractRange, Math.max(0, Math.ceil(pilotContractCooldown)) + ' S');
+    setFlightHudText(fields.contractDir, 'HOLD SHORT');
+    return;
+  }
+  // With no hoop course to follow, the destination strip is the whole job, so
+  // the panel always carries a live range and bearing to it.
+  const destination = pilotDestinationSite();
+  const distance = destination
+    ? Math.hypot(destination.x - cityPlaneRig.position.x, destination.z - cityPlaneRig.position.z)
+    : pilotContractDistance(pilotContract);
+  setFlightHudText(fields.contractNextLabel, distance < 900 ? 'FINAL · LAND TO GET PAID' : 'DIRECT TO DESTINATION');
+  setFlightHudText(fields.contractRange, pilotDistanceLabel(distance));
+  if (!destination) {
+    setFlightHudText(fields.contractDir, 'CLEARED');
+    return;
+  }
+  const bearing = Math.atan2(destination.x - cityPlaneRig.position.x, destination.z - cityPlaneRig.position.z);
+  const relative = wrapAngle(bearing - planeHeading);
+  const degrees = Math.round(Math.abs(relative) * 180 / Math.PI);
+  setFlightHudText(fields.contractDir, degrees < 10 ? 'AHEAD'
+    : degrees > 150 ? 'BEHIND'
+    : (relative > 0 ? 'RIGHT ' : 'LEFT ') + degrees + '°');
+}
+function showHangar() {
+  if (running) { running = false; paused = false; }
+  updateHealthHudVisibility();
+  renderHangar();
+  showPage('hangar-page');
+}
+function showMissions() {
+  if (running) { running = false; paused = false; }
+  updateHealthHudVisibility();
+  refreshPilotMenu();
+  renderPilotMissions();
+  showPage('missions-page');
+}
+function renderHangar() {
+  refreshPilotMenu();
+  const list = $('plane-list');
+  if (list) {
+    list.replaceChildren();
+    for (const plane of PLANES) {
+      const isOwned = ownedPlanes.has(plane.id);
+      const isSelected = selectedPlane === plane.id;
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'plane-card' + (isSelected ? ' selected' : '') + (isOwned ? '' : ' locked');
+      card.style.setProperty('--plane-color', '#' + plane.color.toString(16).padStart(6, '0'));
+      card.style.setProperty('--plane-accent', '#' + plane.accent.toString(16).padStart(6, '0'));
+      card.innerHTML =
+        '<span class="plane-swatch"></span>' +
+        '<span><b class="plane-name">' + plane.name + '</b>' +
+        '<small class="plane-tag">' + plane.tagline + ' · THRUST ×' + plane.thrust.toFixed(2) + ' · HANDLING +' + Math.round((plane.handling - 1) * 100) + '%</small></span>' +
+        '<span class="plane-action">' + (isSelected ? 'SELECTED' : isOwned ? 'SELECT' : '◆ ' + plane.cost.toLocaleString()) + '</span>';
+      card.addEventListener('click', () => {
+        if (!isOwned) {
+          if (credits < plane.cost) {
+            card.querySelector('.plane-action').textContent = 'NEED ' + (plane.cost - credits).toLocaleString() + ' MORE';
+            return;
+          }
+          credits -= plane.cost;
+          ownedPlanes.add(plane.id);
+          save('tr-credits', credits);
+          save('tr-planes-owned', JSON.stringify([...ownedPlanes]));
+        }
+        selectedPlane = plane.id;
+        save('tr-plane-selected', selectedPlane);
+        applySelectedAircraft();
+        refreshWallet();
+        renderHangar();
+      });
+      list.append(card);
+    }
+  }
+  const upgradeList = $('plane-upgrade-list');
+  if (!upgradeList) return;
+  upgradeList.replaceChildren();
+  const upgrades = [
+    { key: 'engine', name: 'ENGINE', description: 'Prop and jet thrust. Every level adds 7% power and a little top speed.' },
+    { key: 'wings', name: 'WINGS', description: 'Faster roll, crisper turn-in and a slightly wider bank limit.' },
+    { key: 'airframe', name: 'AIRFRAME', description: 'Less drag, a softer stall and a higher G limit.' }
+  ];
+  for (const upgrade of upgrades) {
+    const level = planeUpgradeLevels[upgrade.key];
+    const row = document.createElement('div');
+    row.className = 'plane-upgrade';
+    const pips = Array.from({ length: 5 }, (_, i) => '<i class="' + (i < level ? 'on' : '') + '"></i>').join('');
+    const cost = PLANE_UPGRADE_COSTS[Math.min(level, PLANE_UPGRADE_COSTS.length - 1)];
+    row.innerHTML =
+      '<div class="plane-upgrade-info"><b>' + upgrade.name + ' · LV ' + level + '/5</b>' +
+      '<small>' + upgrade.description + '</small><div class="pips">' + pips + '</div></div>';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.disabled = level >= 5;
+    button.textContent = level >= 5 ? 'MAXED' : 'UPGRADE · ◆ ' + cost.toLocaleString();
+    button.addEventListener('click', () => {
+      if (level >= 5) return;
+      if (credits < cost) { button.textContent = 'NEED ' + (cost - credits).toLocaleString() + ' MORE'; return; }
+      credits -= cost;
+      planeUpgradeLevels[upgrade.key]++;
+      save('tr-credits', credits);
+      save('tr-plane-upgrades', JSON.stringify(planeUpgradeLevels));
+      refreshWallet();
+      renderHangar();
+    });
+    row.append(button);
+    upgradeList.append(row);
+  }
+}
+function applySelectedAircraft() {
+  if (!cityPlaneRig || !cityWorldReady) return;
+  const position = cityPlaneRig.position.clone();
+  const rotation = cityPlaneRig.rotation.clone();
+  scene.remove(cityPlaneRig);
+  const spec = selectedPlaneSpec();
+  cityPlaneRig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet });
+  cityPlaneRig.position.copy(position);
+  cityPlaneRig.rotation.copy(rotation);
+  cityPlaneRig.visible = true;
+  scene.add(cityPlaneRig);
+  mountSuppliedAircraftModel(cityPlaneRig, spec.id);
+  resetAircraftToRunway();
+  // A smaller aircraft cannot honour a four-seat VIP charter. Dispatch swaps
+  // the job rather than leaving an impossible contract on the board.
+  if (pilotContract && !pilotContract.completed && !pilotContractFitsPlane(pilotContract)) {
+    pilotContract = null;
+    ensurePilotContract(true);
+  }
+}
+
 // --- flight simulator --------------------------------------------------------
 // The game is flown, not driven: the player starts strapped into the aircraft on
 // the airport runway, the instruments replace the car HUD, and the driving
@@ -7392,21 +9908,34 @@ function ensureFlightHud() {
       '<div class="fh-readout"><span>HDG</span><b id="fh-hdg">000</b><small>&deg;</small></div>' +
       '<div class="fh-readout"><span>THR</span><b id="fh-thr">0</b><small>%</small></div>' +
       '<div class="fh-throttle"><i id="fh-thr-fill"></i></div>' +
+      '<div class="fh-boost"><span>BOOST <small id="fh-boost-note">SHIFT</small></span><div class="fh-throttle"><i id="fh-boost-fill"></i></div></div>' +
       '<div class="fh-pair">' +
         '<div class="fh-readout"><span>AOA</span><b id="fh-aoa">0</b><small>DEG</small></div>' +
         '<div class="fh-readout"><span>G</span><b id="fh-g">1.0</b><small>LOAD</small></div>' +
       '</div>' +
     '</div>' +
-    '<div class="fh-status"><b id="fh-status">PARKED</b><span id="fh-stall">STALL</span></div>' +
+    '<div class="fh-status"><b id="fh-status">PARKED</b><span id="fh-stall">STALL</span><span id="fh-assist" class="fh-assist-badge">ASSIST</span></div>' +
+    '<div class="fh-contract hidden" id="fh-contract">' +
+      '<div class="fh-contract-top"><small id="fh-contract-label">CONTRACT</small><span class="fh-contract-reward" id="fh-contract-reward">◆ 0</span></div>' +
+      '<div class="fh-contract-route" id="fh-contract-route">→ DESTINATION</div>' +
+      '<div class="fh-contract-next"><span id="fh-contract-next-label">DIRECT TO DESTINATION</span><b id="fh-contract-range">--</b><i id="fh-contract-dir"></i></div>' +
+    '</div>' +
     '<div class="fh-config" id="fh-config">FLAPS 0&deg; &middot; GEAR DOWN &middot; TRIM 0</div>' +
     '<div class="fh-nav" id="fh-nav">' +
       '<span>NEAREST STRIP</span>' +
       '<b id="fh-nav-name">CITY AIRPORT</b>' +
       '<em id="fh-nav-dist">0 M</em>' +
       '<i id="fh-nav-dir">PARKED</i>' +
+      '<small id="fh-nav-wind" class="fh-nav-wind">WIND ---/--</small>' +
+      '<small id="fh-nav-papi" class="fh-nav-papi"></small>' +
       '<small id="fh-nav-visited">ISLANDS 0/6</small>' +
-    '</div>';
+    '</div>' +
+    '<button id="fh-chart-button" type="button" class="fh-chart-button" aria-label="Open the enroute chart">MAP</button>';
   document.body.appendChild(flightHud);
+  flightHud.querySelector('#fh-chart-button')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    toggleFlightChart();
+  });
   flightHudFields = {
     ias: document.getElementById('fh-ias'),
     alt: document.getElementById('fh-alt'),
@@ -7422,7 +9951,19 @@ function ensureFlightHud() {
     navName: document.getElementById('fh-nav-name'),
     navDist: document.getElementById('fh-nav-dist'),
     navDir: document.getElementById('fh-nav-dir'),
-    navVisited: document.getElementById('fh-nav-visited')
+    navWind: document.getElementById('fh-nav-wind'),
+    navPapi: document.getElementById('fh-nav-papi'),
+    navVisited: document.getElementById('fh-nav-visited'),
+    contract: document.getElementById('fh-contract'),
+    contractLabel: document.getElementById('fh-contract-label'),
+    contractRoute: document.getElementById('fh-contract-route'),
+    contractReward: document.getElementById('fh-contract-reward'),
+    contractNextLabel: document.getElementById('fh-contract-next-label'),
+    contractRange: document.getElementById('fh-contract-range'),
+    contractDir: document.getElementById('fh-contract-dir'),
+    assist: document.getElementById('fh-assist'),
+    boostFill: document.getElementById('fh-boost-fill'),
+    boostNote: document.getElementById('fh-boost-note')
   };
 }
 function setFlightHudVisible(visible) {
@@ -7435,39 +9976,54 @@ function updateFlightHud() {
   // reads: true airspeed corrected for air density. Climb/descent is air-mass
   // vertical speed, so a gust does not lie to the pilot.
   const knots = flightIas() * 1.94384;
-  const referenceY = cityAirport?.spawn.y ?? CITY_SEA_LEVEL;
-  const altitudeFt = Math.max(0, planeAltitude - referenceY) * 3.28084;
+  // A real altimeter reads height above sea level. The strip elevation is a few
+  // feet, so the runway reads about zero without pretending the islands are at
+  // the city airport's height.
+  const altitudeFt = Math.max(0, planeAltitude - CITY_SEA_LEVEL) * 3.28084;
   const verticalFpm = planeVerticalSpeed * 196.85;
   const heading = Math.round(((planeHeading * 180 / Math.PI) + 360) % 360) % 360;
-  flightHudFields.ias.textContent = String(Math.round(knots));
-  flightHudFields.alt.textContent = Math.round(altitudeFt).toLocaleString();
-  flightHudFields.vs.textContent = (verticalFpm >= 0 ? '+' : '') + Math.round(verticalFpm);
-  flightHudFields.hdg.textContent = String(heading).padStart(3, '0');
-  flightHudFields.thr.textContent = String(Math.round(flightThrottle * 100));
+  // The airspeed indicator never reads below zero: reversing on the ground is
+  // shown as REVERSE in the status pill, not as negative knots.
+  setFlightHudText(flightHudFields.ias, Math.round(Math.abs(knots)));
+  setFlightHudText(flightHudFields.alt, Math.round(altitudeFt).toLocaleString());
+  setFlightHudText(flightHudFields.vs, (verticalFpm >= 0 ? '+' : '') + Math.round(verticalFpm));
+  setFlightHudText(flightHudFields.hdg, String(heading).padStart(3, '0'));
+  setFlightHudText(flightHudFields.thr, Math.round(flightThrottle * 100));
   flightHudFields.thrFill.style.width = Math.round(flightThrottle * 100) + '%';
-  flightHudFields.aoa.textContent = String(Math.round(planeAlpha * 180 / Math.PI));
-  flightHudFields.g.textContent = planeGrounded ? '1.0' : planeLoadG.toFixed(1);
+  setFlightHudText(flightHudFields.aoa, Math.round(planeAlpha * 180 / Math.PI));
+  setFlightHudText(flightHudFields.g, planeGrounded ? '1.0' : planeLoadG.toFixed(1));
   flightHudFields.g.classList.toggle('hot', !planeGrounded && planeLoadG > FLIGHT.gLimit * 0.82);
   const flapDegrees = Math.round(planeFlaps * 30);
-  flightHudFields.config.textContent =
+  setFlightHudText(flightHudFields.config,
     'FLAPS ' + flapDegrees + '\u00B0  \u00B7  GEAR ' + (planeGearDown ? 'DOWN' : 'UP') +
     '  \u00B7  TRIM ' + (planeTrim > 0 ? '+' : '') + Math.round(planeTrim * 100) +
+    (keys.reverse ? '  \u00B7  REV' : '') +
     (Math.abs(planeBeta) > 0.05 ? '  \u00B7  SLIP ' + Math.round(Math.abs(planeBeta) * 57.3) + '\u00B0' : '') +
-    (planeOverspeed ? '  \u00B7  OVERSPEED' : '');
+    (planeOverspeed ? '  \u00B7  OVERSPEED' : ''));
   const touchFlaps = document.getElementById('ft-flaps');
-  if (touchFlaps) touchFlaps.textContent = 'FLAPS ' + flapDegrees;
+  if (touchFlaps) setFlightHudText(touchFlaps, 'FLAPS ' + flapDegrees);
   const touchGear = document.getElementById('ft-gear');
-  if (touchGear) touchGear.textContent = 'GEAR ' + (planeGearDown ? 'DN' : 'UP');
+  if (touchGear) setFlightHudText(touchGear, 'GEAR ' + (planeGearDown ? 'DN' : 'UP'));
   const stalling = !planeGrounded &&
     (planeStalled || planeAlpha > FLIGHT.alphaStall * 0.86 || flightIas() < flightStallSpeed() * 1.02);
   flightHudFields.stall.classList.toggle('show', stalling);
   // The red STALL badge carries the warning; the status bar itself stays on the
   // phase so a stall never reads "STALL STALL".
-  flightHudFields.status.textContent = planeGrounded
-    ? (flightThrottle > 0.6 && planeSpeedMps > FLIGHT.rotateSpeed ? 'ROTATE'
-      : planeSpeedMps > 0.5 ? 'ON GROUND' : 'PARKED')
-    : (planeOverspeed ? 'OVERSPEED' : 'AIRBORNE');
+  setFlightHudText(flightHudFields.status, planeGrounded
+    ? (keys.reverse && planeSpeedMps < -0.2 ? 'REVERSE'
+      : flightThrottle > 0.55 && planeSpeedMps > FLIGHT.rotateSpeed * 0.94 ? 'ROTATE'
+        : planeSpeedMps > 0.5 ? 'ON GROUND' : 'PARKED')
+    : (planeOverspeed ? 'OVERSPEED' : 'AIRBORNE'));
+  if (flightHudFields.assist) {
+    setFlightHudText(flightHudFields.assist, pilotAssist ? 'ASSIST' : 'MANUAL');
+    flightHudFields.assist.classList.toggle('off', !pilotAssist);
+  }
+  if (flightHudFields.boostFill) {
+    flightHudFields.boostFill.style.width = pilotBoost.toFixed(0) + '%';
+    setFlightHudText(flightHudFields.boostNote, pilotBoostActive ? 'BOOSTING' : 'SHIFT');
+  }
   updateFlightNav();
+  updatePilotHud();
 }
 // The nearest strip readout is the island chain's signpost: name, range and a
 // left/right turn hint relative to the nose.
@@ -7496,16 +10052,32 @@ function updateFlightNav() {
   const relative = wrapAngle(bearing - planeHeading);
   const degrees = Math.round(Math.abs(relative) * 180 / Math.PI);
   fields.navDir.textContent = planeGrounded
-    ? (planeSpeedMps > 0.5 ? 'ROLLING' : 'PARKED')
+    ? (planeSpeedMps < -0.2 ? 'REVERSE' : planeSpeedMps > 0.5 ? 'ROLLING' : 'PARKED')
     : degrees < 10 ? 'AHEAD'
     : degrees > 150 ? 'BEHIND'
     : (relative > 0 ? 'RIGHT ' : 'LEFT ') + degrees + '°';
   fields.navDir.classList.toggle('fh-nav-right', !planeGrounded && Math.abs(relative) > 0.17);
+  if (fields.navWind) fields.navWind.textContent = flightWindLabel();
+  if (fields.navPapi) {
+    if (papiState) {
+      // The four-light presentation is the authoritative state: two white and
+      // two red is on slope, more white is high, fewer white is low.
+      const label = papiState.whites === 2 ? 'ON PATH' : papiState.whites >= 3 ? 'HIGH' : 'LOW';
+      // Phones get the short form in the strip pill; desktops keep the angle.
+      // Naming the strip matters when the nearest airport is a different one.
+      fields.navPapi.textContent = window.innerWidth <= 720
+        ? 'PAPI ' + papiState.site.name + ' ' + papiState.whites + 'W' + (4 - papiState.whites) + 'R \u00B7 ' + label
+        : 'PAPI ' + papiState.site.name + ' ' + papiState.angle.toFixed(1) + '\u00B0 ' + papiState.whites + 'W' + (4 - papiState.whites) + 'R \u00B7 ' + label;
+    } else {
+      fields.navPapi.textContent = '';
+    }
+  }
   fields.navVisited.textContent = 'ISLANDS ' + cityVisitedIslands.size + '/' + cityIslands.length;
 }
-function resetAircraftToRunway() {
-  if (!cityPlaneRig || !cityAirport) return;
-  const spawn = cityAirport.spawn;
+function resetAircraftToRunway(spawnOverride = null) {
+  if (!cityPlaneRig) return;
+  const spawn = spawnOverride || cityAirport?.spawn;
+  if (!spawn) return;
   cityPlaneRig.position.set(spawn.x, spawn.y, spawn.z);
   cityPlaneRig.rotation.set(0, spawn.heading, 0);
   cityPlaneRig.visible = true;
@@ -7546,12 +10118,15 @@ function resetAircraftToRunway() {
 function crashCityAircraft(reason) {
   cameraShake = Math.max(cameraShake, 1.1);
   playTone(110, 0.4, 'sawtooth', 0.07);
-  showCityHint('CRASH · ' + reason + ' · RESET TO RUNWAY', 3600);
   resetAircraftToRunway();
+  // The contract survives a crash: the destination is still the destination,
+  // and the flight restarts from the city runway.
+  showCityHint('CRASH · ' + reason + ' · BACK TO THE RUNWAY', 3800);
 }
 function enterFlightSim() {
   if (!cityWorldReady || !cityPlaneRig || !cityAirport) return false;
   ensureFlightHud();
+  closeFlightChart();
   flightModeActive = true;
   document.body.classList.add('flight-mode');
   setFlightHudVisible(true);
@@ -7566,143 +10141,38 @@ function enterFlightSim() {
   if (cityCrimeHud) cityCrimeHud.style.display = 'none';
   if (cityChaseReasonHud) cityChaseReasonHud.style.display = 'none';
   resetAircraftToRunway();
-  loadAircraftModel(cityPlaneRig);
   // The driving camera is clipped at 220 m; from the air the city has to stay
   // visible, so flight mode opens the far plane and the fog with it.
   camera.far = 1600;
   camera.updateProjectionMatrix();
   scene.fog.near = 320;
   scene.fog.far = 1500;
+  ensurePilotContract();
+  pilotContractCooldown = 0;
+  pilotBoost = 100;
   updateFlightHud();
   updateHealthHudVisibility();
-  showCityHint('CLEARED FOR TAKEOFF · HOLD W · ROTATE AT 58 KT', 5200);
+  const job = pilotContract
+    ? 'CONTRACT · ' + pilotLoadText(pilotContract) + ' → ' + pilotContract.destination + ' · ' + pilotDistanceLabel(pilotContractDistance(pilotContract)) + ' · LAND TO GET PAID'
+    : 'CLEARED FOR TAKEOFF';
+  showCityHint(job + ' · HOLD W · ROTATE 58 KT · SHIFT BOOST', 6000);
   return true;
 }
 function leaveFlightSim() {
   flightModeActive = false;
+  // Never leave the simplified skyline geometry in place for the street view.
+  applyCityFlightLod(false);
+  closeFlightChart();
   document.body.classList.remove('flight-mode');
   if (flightHud) flightHud.classList.add('hidden');
+  if (cityCloudGroup) cityCloudGroup.visible = false;
+  const cloudHaze = $('cloud-haze');
+  if (cloudHaze) cloudHaze.style.opacity = '0';
+  if (papiUnit) papiUnit.group.visible = false;
+  $('speed-lines').style.opacity = '0';
   camera.far = 220;
   camera.updateProjectionMatrix();
   resetAtmosphere();
-}
-// A downloadable airport replaces the procedural terminal, hangar, tower and
-// markings while the drivable runway deck underneath stays exactly where the
-// hitboxes expect it. glTF first (Sketchfab), then FBX (CGTrader / 3ds Max).
-function loadAirportModel() {
-  if (airportModel || !cityAirport || typeof gltfLoader === 'undefined') return;
-  const keepVisible = new Set([
-    'airport_runway', 'airport_taxiway', 'airport_apron', 'airport_hangar_pad',
-    'airport_tower_pad', 'airport_fuel_pad', 'airport_shoulder'
-  ]);
-  // A Sketchfab download usually unpacks to assets/airport/scene.gltf beside its
-  // .bin and textures; a single-file export can sit at assets/airport.glb; an
-  // FBX export from CGTrader sits beside its textures in assets/airport/.
-  const sources = [
-    { url: './assets/airport/scene.gltf', loader: gltfLoader },
-    { url: './assets/airport.glb', loader: gltfLoader },
-    { url: './assets/airport/airport.glb', loader: gltfLoader },
-    { url: './assets/airport/scene.fbx', loader: fbxLoader },
-    { url: './assets/airport/airport.fbx', loader: fbxLoader }
-  ];
-  const trySource = (index) => {
-    if (index >= sources.length) return;
-    const source = sources[index];
-    source.loader.load(source.url, (result) => placeModel(result.scene || result, source.url), undefined, () => trySource(index + 1));
-  };
-  const placeModel = (model, sourceUrl) => {
-    try {
-      if (!model) return;
-      model.name = 'sketchfab_airport';
-      model.updateMatrixWorld(true);
-      const bounds = new THREE.Box3().setFromObject(model);
-      const size = bounds.getSize(new THREE.Vector3());
-      const horizontal = Math.max(size.x, size.z);
-      if (!Number.isFinite(horizontal) || horizontal < 0.01) return;
-      const scale = 330 / horizontal;
-      model.scale.setScalar(scale);
-      // Lay the model's long axis along the runway heading, then sit it on the deck.
-      model.rotation.y = cityAirport.heading + (size.x >= size.z ? Math.PI / 2 : 0);
-      model.updateMatrixWorld(true);
-      const placed = new THREE.Box3().setFromObject(model);
-      const centre = placed.getCenter(new THREE.Vector3());
-      model.position.set(
-        cityAirport.center.x - centre.x,
-        cityAirport.deckY - placed.min.y,
-        cityAirport.center.z - centre.z
-      );
-      model.traverse((object) => {
-        // Imported scenes sometimes ship their own lights and cameras; the city
-        // already owns its lighting rig, so keep them out of the render.
-        if (object.isLight || object.isCamera) object.visible = false;
-        if (!object.isMesh) return;
-        object.castShadow = false;
-        object.receiveShadow = GRAPHICS_QUALITY_PRESETS[graphicsQuality].shadowMapSize > 0;
-        object.userData.graphicsShadowReceiver = true;
-      });
-      for (const child of cityAirport.group.children) {
-        if (keepVisible.has(child.name)) continue;
-        child.visible = false;
-      }
-      cityRoot.add(model);
-      airportModel = model;
-      console.info('Loaded the imported airport model in place of the procedural airport.', sourceUrl);
-    } catch (error) {
-      console.warn('Airport model could not be placed:', error);
-    }
-  };
-  // No model delivered yet: the procedural airport stays as the stand-in.
-  trySource(0);
-}
-// A downloadable Sketchfab jet can replace the default airframe. Unzip a model
-// to assets/plane/scene.gltf (or drop a single assets/plane.glb) and the flight
-// rig below keeps its physics while the visible plane changes.
-const AIRCRAFT_MODEL_FORWARD = Math.PI;
-function loadAircraftModel(rig) {
-  if (!rig || aircraftModel || typeof gltfLoader === 'undefined') return;
-  const sources = ['./assets/plane/scene.gltf', './assets/plane.glb', './assets/plane/plane.glb'];
-  const trySource = (index) => {
-    if (index >= sources.length) return;
-    gltfLoader.load(sources[index], placeModel, undefined, () => trySource(index + 1));
-  };
-  const placeModel = (gltf) => {
-    try {
-      const model = gltf.scene;
-      model.name = 'sketchfab_aircraft';
-      model.updateMatrixWorld(true);
-      let bounds = new THREE.Box3().setFromObject(model);
-      let size = bounds.getSize(new THREE.Vector3());
-      // Most Sketchfab exports point the nose down -Z, and some arrive sideways;
-      // line the long axis up with the rig's +Z before scaling.
-      if (size.x > size.z * 1.3) {
-        model.rotation.y = Math.PI / 2;
-        model.updateMatrixWorld(true);
-        bounds.setFromObject(model);
-        size = bounds.getSize(new THREE.Vector3());
-      }
-      const length = size.z;
-      if (!Number.isFinite(length) || length < 0.01) return;
-      model.rotation.y += AIRCRAFT_MODEL_FORWARD;
-      model.scale.setScalar(14 / length);
-      model.updateMatrixWorld(true);
-      bounds.setFromObject(model);
-      const centre = bounds.getCenter(new THREE.Vector3());
-      model.position.set(-centre.x, -bounds.min.y, -centre.z);
-      model.traverse((object) => {
-        if (!object.isMesh) return;
-        object.castShadow = false;
-        object.receiveShadow = false;
-      });
-      for (const child of rig.children) child.visible = false;
-      rig.add(model);
-      aircraftModel = model;
-      console.info('Loaded the Sketchfab aircraft model.');
-    } catch (error) {
-      console.warn('Aircraft model could not be placed:', error);
-    }
-  };
-  // No model delivered yet: the procedural aircraft stays in service.
-  trySource(0);
 }
 function resetCityExtraVehicles() {
   cityPilotedKind='car';
@@ -8162,12 +10632,12 @@ function cityStructureBlockedAt(x,y,z,radius=1.4) {
   }
   return false;
 }
-function updateCityCameraRig(dt,rig,offsetScale=1.2) {
+function updateCityCameraRig(dt,rig,offsetScale=1.2,options={}) {
   cityCameraAnchor.position.copy(rig.position);
   cityCameraAnchor.rotation.set(0,rig.rotation.y,0);
   cityCameraAnchor.scale.copy(rig.scale);
   cityCameraAnchor.updateMatrixWorld(true);
-  applyCameraMode(camera,cityCameraAnchor,dt,1,{offsetScale});
+  applyCameraMode(camera,cityCameraAnchor,dt,1,{...options,offsetScale});
   cameraShake=THREE.MathUtils.damp(cameraShake,0,7,dt);
   if (cameraShake>0.01) camera.position.x+=Math.sin(performance.now()*0.03)*cameraShake*0.12;
 }
@@ -8186,6 +10656,14 @@ function updateCityDrivingHud(dt,speedKmh,stats) {
   if (hitCooldown>0) hitCooldown-=dt;
 }
 function updateCityTrafficBots(dt,collideWithPlayer=true) {
+  // From altitude the cars are a few pixels wide: simulating and drawing them
+  // costs frame time without changing the picture. They come back on approach.
+  const highAboveCity = flightModeActive && !planeGrounded &&
+    planeAltitude > (cityAirport?.spawn.y ?? CITY_SEA_LEVEL) + 120;
+  if (highAboveCity) {
+    for (const bot of cityTraffic) if (bot.mesh.visible) bot.mesh.visible = false;
+    return;
+  }
   cityTrafficSpawnTimer-=dt;
   if (cityTraffic.length<CITY_TRAFFIC_TARGET&&cityTrafficSpawnTimer<=0) {
     spawnCityTraffic();
@@ -8193,6 +10671,7 @@ function updateCityTrafficBots(dt,collideWithPlayer=true) {
   }
   for (let botIndex=cityTraffic.length-1;botIndex>=0;botIndex--) {
     const bot=cityTraffic[botIndex];
+    if (!bot.mesh.visible) bot.mesh.visible = true;
     const distanceToPlayer=Math.hypot(bot.mesh.position.x-player.position.x,bot.mesh.position.z-player.position.z);
     if (distanceToPlayer>330) {
       scene.remove(bot.mesh);
@@ -8342,14 +10821,17 @@ function flightAirDensity(altitude) {
   return FLIGHT_RHO0 * Math.pow(1 - 2.25577e-5 * h, 4.25588);
 }
 function flightWindAt() {
-  // A steady wind plus layered gusts, from a fixed quarter so the drift on
-  // approach is predictable.
-  const base = 4.0;
+  // A steady wind plus layered gusts. It strengthens with height (surface
+  // friction dies away) and veers slowly, so the tower windsock and the drift
+  // on final are telling the same story.
+  const aboveSea = Math.max(0, planeAltitude - CITY_SEA_LEVEL);
+  const heightFactor = THREE.MathUtils.clamp(aboveSea / 520, 0, 1);
+  const base = 3.6 + 2.5 * heightFactor;
   const gust = 0.55 * Math.sin(flightTime * 0.29 + 1.7) +
     0.30 * Math.sin(flightTime * 0.83 + 4.2) +
     0.15 * Math.sin(flightTime * 2.10 + 0.4);
   const speed = base * (1 + 0.4 * gust);
-  const from = 4.35;
+  const from = 4.35 + 0.16 * Math.sin(flightTime * 0.041) + heightFactor * 0.14;
   return {
     x: -Math.sin(from) * speed,
     z: -Math.cos(from) * speed,
@@ -8358,12 +10840,23 @@ function flightWindAt() {
     from
   };
 }
+function flightWindLabel() {
+  const wind = flightWindAt();
+  const fromDegrees = Math.round(((wind.from * 180 / Math.PI) + 360) % 360) % 360;
+  const knots = Math.round(Math.hypot(wind.x, wind.z) * 1.944);
+  return 'WIND ' + String(fromDegrees).padStart(3, '0') + '° / ' + String(knots).padStart(2, '0') + ' KT';
+}
 function flightThrust(tas, rho) {
   if (flightThrottle <= 0) return 0;
   // A piston prop makes roughly constant shaft power: static thrust is capped,
-  // then T = eta*P/V once the aircraft is moving.
+  // then T = eta*P/V once the aircraft is moving. The hangar's engine levels,
+  // the selected airframe and the arcade boost all scale that same curve.
   const available = FLIGHT.propEfficiency * FLIGHT.power / Math.max(tas, 4.5);
-  return flightThrottle * Math.min(FLIGHT.staticThrust, available) * (rho / FLIGHT_RHO0);
+  const engineLevel = 1 + planeUpgradeLevels.engine * 0.07;
+  const aircraft = selectedPlaneSpec();
+  const boost = pilotBoostActive ? 1.6 : 1;
+  return flightThrottle * Math.min(FLIGHT.staticThrust, available) *
+    (rho / FLIGHT_RHO0) * engineLevel * aircraft.thrust * boost;
 }
 function flightIas() {
   return planeTas * Math.sqrt(flightAirDensity(planeAltitude) / FLIGHT_RHO0);
@@ -8417,7 +10910,10 @@ function stepFlightTrim(direction) {
 // wing cannot be flown to the bank stop: positive is right.
 function steeredBank(steer) {
   if (!steer) return 0;
-  const limit = planeStalled ? 0.35 : FLIGHT.maxBank;
+  const handling = selectedPlaneSpec().handling * (1 + planeUpgradeLevels.wings * 0.025);
+  // Pilot assist keeps the aircraft inside a comfortable 60-degree bank, the
+  // way a Roblox flight game does; manual mode still allows the full 75.
+  const limit = planeStalled ? 0.35 : Math.min(FLIGHT.maxBank, (pilotAssist ? 1.05 : FLIGHT.maxBank) * handling);
   // Reading D as a right roll came out as a left then a right bank on screen
   // (the raised wing and the heading disagreed), so the aileron follows the
   // sign players actually see: D brings the right wing up, A the left.
@@ -8434,23 +10930,38 @@ function updateCityAircraft(dt, stats) {
   if (keys.accelerate) flightThrottle = Math.min(1, flightThrottle + 0.55 * dt);
   if (keys.brake) flightThrottle = Math.max(0, flightThrottle - 0.8 * dt);
   flightTime += dt;
+  // Arcade boost: a short burst of extra thrust that recharges in flight. It
+  // only works in the air, so it cannot be used to skip the takeoff roll.
+  pilotBoostActive = !!(keys.nitro && pilotBoost > 0 && !planeGrounded);
+  pilotBoost = THREE.MathUtils.clamp(pilotBoost + (pilotBoostActive ? -34 : 9) * dt, 0, 100);
   const rho = flightAirDensity(planeAltitude);
   const weight = FLIGHT.mass * 9.81;
 
   if (planeGrounded) {
     // --- ground roll: thrust, rolling friction, wheel brakes -----------------
     const thrust = flightThrottle * FLIGHT.staticThrust * (rho / FLIGHT_RHO0);
+    // Thrust reversers: a jet can slow after touchdown and push back from the
+    // gate, but it cannot taxi backwards at speed. A little over half of
+    // static thrust covers both and leaves the wheel brakes authoritative.
+    const reverseThrust = keys.reverse ? FLIGHT.staticThrust * 0.55 * (rho / FLIGHT_RHO0) : 0;
     const rolling = keys.drift ? 0.55 : 0.018;
     const aeroDrag = 0.5 * rho * planeTas * planeTas * FLIGHT.wingArea *
       (FLIGHT.cd0 + (planeGearDown ? FLIGHT.gearCd : 0) + FLIGHT.flapCd * planeFlaps);
     const decel = rolling * 9.81 + aeroDrag / FLIGHT.mass;
-    planeTas = Math.max(0, planeTas + (thrust / FLIGHT.mass - (planeTas > 0.2 ? decel : 0)) * dt);
+    const resistance = Math.abs(planeTas) > 0.2 ? decel * Math.sign(planeTas) : 0;
+    planeTas += ((thrust - reverseThrust) / FLIGHT.mass - resistance) * dt;
+    // Reversers only ever taxi at walking pace: this cap is what stops the key
+    // from turning into a backwards runway run.
+    if (planeTas < -3.5) planeTas = -3.5;
+    if (!keys.reverse && planeTas < 0 && planeTas > -0.35) planeTas = 0;
     planeSpeedMps = planeTas;
     // Nosewheel steering is powerful at taxi speed and gentle at rotation speed.
-    if (planeTas > 0.3) {
-      const nosewheel = THREE.MathUtils.clamp(7 / Math.max(planeTas, 5), 0.35, 1);
+    if (Math.abs(planeTas) > 0.3) {
+      const nosewheel = THREE.MathUtils.clamp(7 / Math.max(Math.abs(planeTas), 5), 0.35, 1);
       const groundSteer = THREE.MathUtils.clamp(steer + rudder, -1, 1);
-      planeHeading = wrapAngle(planeHeading - groundSteer * 0.62 * nosewheel * dt);
+      // Backing up swings the nose the other way for the same wheel input, the
+      // same way a car reverses.
+      planeHeading = wrapAngle(planeHeading - groundSteer * 0.62 * nosewheel * Math.sign(planeTas) * dt);
     }
     planeRoll = THREE.MathUtils.damp(planeRoll, 0, 8, dt);
     planeRollRate = 0;
@@ -8528,9 +11039,10 @@ function updateCityAircraft(dt, stats) {
     // the model; only the render (rig.rotation.z, camera lean) flips it.
     const bankTarget = steeredBank(steer);
     // Sharp, direct ailerons: a tap reaches a useful bank instead of waiting a
-    // second, and the wings still level themselves when the key is released.
-    planeRoll = THREE.MathUtils.damp(planeRoll, bankTarget, steer ? 5.0 : 2.0, dt);
-    planeRollRate = THREE.MathUtils.damp(planeRollRate, (bankTarget - planeRoll) * 1.2, 4.5, dt);
+    // second. Pilot assist levels the wings harder when the key is released.
+    const handlingFactor = selectedPlaneSpec().handling * (1 + planeUpgradeLevels.wings * 0.06);
+    planeRoll = THREE.MathUtils.damp(planeRoll, bankTarget, (steer ? 5.0 : pilotAssist ? 4.0 : 2.0) * handlingFactor, dt);
+    planeRollRate = THREE.MathUtils.damp(planeRollRate, (bankTarget - planeRoll) * 1.2 * handlingFactor, 4.5, dt);
     if (planeStalled) planeRollRate += Math.sin(flightTime * 2.7) * 1.5 * dt;
     // Rudder in a stall can autorotate the wing into a spin: yaw and roll both
     // build while the wing is stalled, and releasing the rudder lets the nose
@@ -8555,13 +11067,19 @@ function updateCityAircraft(dt, stats) {
     }
 
     // --- wing ----------------------------------------------------------------
-    const stallAlpha = FLIGHT.alphaStall + planeFlaps * 0.025;
+    const stallAlpha = FLIGHT.alphaStall + planeFlaps * 0.025 + planeUpgradeLevels.airframe * 0.006;
     const clMaxWing = FLIGHT.clMax + planeFlaps * FLIGHT.flapCl;
     planeAlpha = THREE.MathUtils.clamp(planePitch - planeGamma, -0.45, 0.80);
+    // Assist gently lowers the nose as the wing approaches the stall instead of
+    // letting a held pitch key ride straight into the buffet.
+    if (pilotAssist && planeAlpha > stallAlpha * 0.96 && pitchInput >= 0) {
+      planePitch = Math.max(-0.2, planePitch - 0.5 * dt);
+      planeAlpha = THREE.MathUtils.clamp(planePitch - planeGamma, -0.45, 0.80);
+    }
     let cl = FLIGHT.cl0 + FLIGHT.clAlpha * planeAlpha + planeFlaps * FLIGHT.flapCl * 1.06;
     let separation = 0;
     if (planeAlpha > stallAlpha) {
-      separation = planeAlpha - stallAlpha;
+      separation = (planeAlpha - stallAlpha) * (pilotAssist ? 0.72 : 1);
       cl = clMaxWing - separation * 5.4;   // post-stall lift collapse
       planeStalled = true;
     } else {
@@ -8575,6 +11093,15 @@ function updateCityAircraft(dt, stats) {
     const waterYHere = cityWaterHeightAt(rig.position.x, rig.position.z);
     const overWaterHere = waterYHere !== null && (groundYHere === null || waterYHere > groundYHere + 0.4);
     const surfaceY = overWaterHere ? waterYHere : (groundYHere ?? citySafeGroundY(rig.position.x, rig.position.z));
+    // Assist drops the gear automatically on a low approach, so a new player
+    // does not lose a contract to a gear-up landing.
+    if (pilotAssist && !planeGearDown && !planeGrounded && planeAltitude - surfaceY < 95 &&
+        flightIas() < 72 && flightTime - pilotGearHintAt > 10) {
+      planeGearDown = true;
+      pilotGearHintAt = flightTime;
+      playTone(165, 0.3, 'sawtooth', 0.035);
+      showCityHint('PILOT ASSIST · GEAR AUTO-DOWN', 1800);
+    }
     const groundEffect = THREE.MathUtils.clamp(1 - Math.max(0, planeAltitude - surfaceY) / FLIGHT.wingSpan, 0, 1);
 
     const q = 0.5 * rho * planeTas * planeTas;
@@ -8594,13 +11121,15 @@ function updateCityAircraft(dt, stats) {
       if (trimTarget < planeTrim) planeTrim = THREE.MathUtils.damp(planeTrim, trimTarget, 0.55, dt);
     }
     const inducedK = FLIGHT.inducedK * (1 - 0.30 * groundEffect);
-    const cd = FLIGHT.cd0 +
+    const cd = Math.max(0.012, FLIGHT.cd0 - planeUpgradeLevels.airframe * 0.0015) +
       (planeGearDown ? FLIGHT.gearCd : 0) +
       FLIGHT.flapCd * planeFlaps       + inducedK * cl * cl +
       Math.abs(planeBeta) * 0.12 +
       (planeStalled ? 0.055 + separation * 0.7 : 0);
     const lift = q * FLIGHT.wingArea * cl * (1 + 0.04 * groundEffect);
-    const drag = q * FLIGHT.wingArea * cd;
+    // Boost also cleans up the drag a little, so the arcade burst is felt as a
+    // surge rather than a small trim change at cruise speed.
+    const drag = q * FLIGHT.wingArea * cd * selectedPlaneSpec().drag * (pilotBoostActive ? 0.84 : 1);
     const thrust = flightThrust(planeTas, rho);
     planeLoadG = lift / weight;
     planeOverspeed = flightIas() > FLIGHT.vne;
@@ -8620,7 +11149,8 @@ function updateCityAircraft(dt, stats) {
     // side force, so a rudder crab bends the track too.
     const sideForce = q * FLIGHT.wingArea * 0.9 * planeBeta;
     const turnRate = (lift * Math.sin(planeRoll) - sideForce) /
-      (FLIGHT.mass * Math.max(planeTas, 16) * Math.max(0.45, cosG));
+      (FLIGHT.mass * Math.max(planeTas, 16) * Math.max(0.45, cosG)) *
+      (pilotAssist ? 1.16 : 1) * selectedPlaneSpec().handling;
     planeHeading = wrapAngle(planeHeading + (turnRate + rudder * 0.22 * rudderAuthority) * dt);
     // Adverse yaw: rolling into a turn drags the nose slightly the other way.
     planeHeading = wrapAngle(planeHeading - planeRollRate * 0.02 * dt);
@@ -8694,7 +11224,11 @@ function updateCityAircraft(dt, stats) {
       // it just found; snapping up was a free landing on rock.
       if (planeAltitude < landingY - 0.8) { crashCityAircraft('TERRAIN IMPACT'); return; }
       if (!planeGearDown) { crashCityAircraft('GEAR-UP LANDING'); return; }
-      if (sink > 6 || Math.abs(planeRoll) > 0.30 || planePitch > 0.30 || planePitch < -0.12) {
+      const maxTouchdownSink = pilotAssist ? 8.5 : 6;
+      const maxTouchdownBank = pilotAssist ? 0.50 : 0.30;
+      const maxTouchdownPitch = pilotAssist ? 0.42 : 0.30;
+      if (sink > maxTouchdownSink || Math.abs(planeRoll) > maxTouchdownBank ||
+          planePitch > maxTouchdownPitch || planePitch < -0.12) {
         crashCityAircraft('HARD LANDING');
         return;
       }
@@ -8710,7 +11244,9 @@ function updateCityAircraft(dt, stats) {
       planeSpeedMps = planeTas;
       playTone(320, 0.2, 'sine', 0.05);
       const site = cityLandingSiteAt(rig.position.x, rig.position.z, landingY);
+      advancePilotMission('landing', 1, site?.name || null);
       const quality = sink < 1.2 ? 'GREASED' : sink < 3 ? 'SMOOTH' : 'FIRM';
+      if (quality !== 'FIRM') advancePilotMission('smooth', 1);
       let message = 'TOUCHDOWN' + (site ? ' · ' + site.name : '') + ' · ' + quality + ' · ' + Math.round(planeSpeedMps * 1.944) + ' KT';
       if (site?.island && !cityVisitedIslands.has(site.name)) {
         cityVisitedIslands.add(site.name);
@@ -8722,13 +11258,24 @@ function updateCityAircraft(dt, stats) {
           message += ' · ALL STRIPS VISITED';
         }
       }
-      showCityHint(message + ' · SPACE TO BRAKE', 4200);
+      const contractResult = completePilotContract(site, { sink, quality });
+      if (contractResult) {
+        message += ' · CONTRACT +' + contractResult.payout.toLocaleString() + ' CR · +' + contractResult.xpGain + ' XP' +
+          (contractResult.landingBonus > 0 ? ' · ' + contractResult.quality + ' LANDING +' + contractResult.landingBonus : '') +
+          (contractResult.rankUps > 0 ? ' · RANK UP · ' + pilotRankTitle() : '');
+      } else if (pilotContract && !pilotContract.completed && site && site.name !== pilotContract.destination) {
+        message += ' · CONTRACT → ' + pilotContract.destination;
+      }
+      showCityHint(message + ' · SPACE TO BRAKE', contractResult ? 6200 : 4200);
     }
   }
 
-  rig.position.y = planeAltitude;
+  rig.position.y = planeAltitude + FLIGHT_VISUAL_LIFT;
   rig.rotation.set(-planePitch, planeHeading, -planeRoll);
   if (rig.userData.propeller) rig.userData.propeller.rotation.z += dt * (7 + flightThrottle * 55);
+  const gearVisible = planeGearDown || planeGrounded;
+  for (const part of rig.userData.gearParts || []) part.visible = gearVisible;
+  for (const hinge of rig.userData.flapParts || []) hinge.rotation.x = -planeFlaps * 0.62;
   actualSpeed = planeSpeedMps * 3.6;
   cityHeading = planeHeading;
   citySpeedMps = planeSpeedMps;
@@ -8737,7 +11284,12 @@ function updateCityAircraft(dt, stats) {
   cityDistance += planeSpeedMps * dt;
   score = Math.floor(cityDistance);
   updateCityTrafficBots(dt, false);
-  updateCityCameraRig(dt, rig, 2.35);
+  const phoneCamera = window.innerWidth <= 680;
+  updateCityCameraRig(dt, rig, phoneCamera ? 3.05 : 2.35, { targetDrop: phoneCamera ? 4.2 : 3.4 });
+  // A first-person camera sits behind the spinning disc, where the dark blades
+  // fill the centre of the screen. Hide the prop only in cockpit/hood views.
+  const firstPersonView = !currentCameraMode().thirdPerson;
+  if (rig.userData.propeller) rig.userData.propeller.visible = !firstPersonView;
   // The chase view leans with the aircraft instead of staying dead level, so a
   // bank shows up in the horizon and a climb shows up in the frame.
   if (planeRoll !== 0 || planePitch !== 0) {
@@ -8751,6 +11303,14 @@ function updateCityAircraft(dt, stats) {
   for (const beacon of cityIslandBeacons) {
     beacon.light.visible = Math.floor((beaconNow + beacon.phase * 500) / 700) % 2 === 0;
   }
+  updateCityFlightLod();
+  updateCityClouds(dt);
+  updatePapiLights();
+  updateCityWindsocks();
+  updatePilotRoute(dt);
+  updatePilotMissions(dt);
+  const airspeedFactor = THREE.MathUtils.clamp((flightIas() - 42) / 48, 0, 1);
+  $('speed-lines').style.opacity = String(airspeedFactor * 0.22 + (pilotBoostActive ? 0.26 : 0));
   updateFlightHud();
   updateAudio();
 }
@@ -8766,10 +11326,11 @@ $('ft-gear')?.addEventListener('click', () => { if (flightModeActive) toggleFlig
 $('ft-trim-up')?.addEventListener('click', () => { if (flightModeActive) stepFlightTrim(1); });
 $('ft-trim-down')?.addEventListener('click', () => { if (flightModeActive) stepFlightTrim(-1); });
 $('menu-play').addEventListener('click', startGame);
-$('garage-play').addEventListener('click', startGame);
+$('hangar-fly').addEventListener('click', startGame);
 $('retry-button').addEventListener('click', startGame);
-$('menu-garage').addEventListener('click', showGarage);
-$('menu-garage').style.display = 'none';
+$('menu-hangar').addEventListener('click', showHangar);
+$('menu-missions').addEventListener('click', showMissions);
+$('missions-fly').addEventListener('click', startGame);
 $('menu-settings').addEventListener('click', showSettings);
 $('pause-button').addEventListener('click', togglePause);
 $('resume-button').addEventListener('click', togglePause);
@@ -8778,6 +11339,15 @@ $('auto-toggle').addEventListener('click', () => {
 autoAccel = !autoAccel;
 save('tr-auto', autoAccel);
 syncSettings();
+});
+$('assist-toggle').addEventListener('click', () => {
+pilotAssist = !pilotAssist;
+save('tr-pilot-assist', pilotAssist);
+syncSettings();
+if (flightModeActive) {
+  updateFlightHud();
+  showCityHint(pilotAssist ? 'PILOT ASSIST ON · AUTO-LEVEL AND SOFTER LANDINGS' : 'PILOT ASSIST OFF · FULL MANUAL CONTROL', 2600);
+}
 });
 $('graphics-quality').addEventListener('change',(event)=>applyGraphicsQuality(event.target.value));
 $('road-mode-toggle').disabled = true;
@@ -9178,7 +11748,6 @@ cityCarRig=player;
 setLocation(locationIndex);
 resetAtmosphere();
 applyGraphicsQuality(graphicsQuality);
-renderGarage();
 refreshWallet();
 resize();
 // Vehicle libraries load after the menu is up (scheduleVehicleModelLoads), so
@@ -9438,7 +12007,54 @@ window.__cityFlight = () => ({
   windKt: +(Math.hypot(planeWind.x, planeWind.z) * 1.944).toFixed(1),
   stallKt: +(flightStallSpeed() * 1.944).toFixed(1),
   grounded: planeGrounded,
-  altitudeFt: Math.round(Math.max(0, planeAltitude - (cityAirport?.spawn.y ?? 0)) * 3.28084)
+  altitudeFt: Math.round(Math.max(0, planeAltitude - CITY_SEA_LEVEL) * 3.28084),
+  aglFt: Math.round(Math.max(0, planeAltitude - (cityGroundHeightAt(cityPlaneRig?.position.x ?? 0, cityPlaneRig?.position.z ?? 0) ?? CITY_SEA_LEVEL)) * 3.28084),
+  wind: flightWindLabel()
+});
+window.__cityMissions = () => pilotMissions.map((mission) => ({
+  id: mission.id,
+  type: mission.type,
+  label: mission.label,
+  target: mission.target,
+  progress: Math.round((Number(mission.progress) || 0) * 10) / 10,
+  reward: mission.reward,
+  xp: mission.xp,
+  destination: mission.destination
+}));
+window.__cityCameraInfo = () => ({
+  mode: currentCameraMode().id,
+  fov: +camera.fov.toFixed(1),
+  position: camera.position.toArray().map((value) => +value.toFixed(2)),
+  quaternion: camera.quaternion.toArray().map((value) => +value.toFixed(3)),
+  plane: cityPlaneRig ? {
+    position: cityPlaneRig.position.toArray().map((value) => +value.toFixed(2)),
+    world: cityPlaneRig.getWorldPosition(new THREE.Vector3()).toArray().map((value) => +value.toFixed(2)),
+    screen: (() => { const point = cityPlaneRig.getWorldPosition(new THREE.Vector3()).project(camera); return { x: +point.x.toFixed(2), y: +point.y.toFixed(2), z: +point.z.toFixed(2) }; })(),
+    cameraDistance: +camera.position.distanceTo(cityPlaneRig.getWorldPosition(new THREE.Vector3())).toFixed(2),
+    heading: +cityPlaneRig.rotation.y.toFixed(3),
+    visible: cityPlaneRig.visible,
+    parent: cityPlaneRig.parent?.name || (cityPlaneRig.parent ? 'unnamed' : 'none'),
+    parentVisible: cityPlaneRig.parent?.visible ?? null,
+    childMeshes: cityPlaneRig.children.filter((child) => child.isMesh).length,
+    scale: cityPlaneRig.scale.toArray().map((value) => +value.toFixed(3))
+  } : null
+});
+// Career telemetry for the automated flight checks: rank, contract and boost
+// live in the same place as the aerodynamics so both can be exercised without
+// hunting through the DOM.
+window.__cityPilot = () => ({
+  rank: pilotRank(),
+  rankTitle: pilotRankTitle(),
+  xp: pilotXp,
+  xpIntoRank: pilotXp % PILOT_XP_PER_RANK,
+  completed: pilotCompleted,
+  assist: pilotAssist,
+  boost: +pilotBoost.toFixed(1),
+  boostActive: pilotBoostActive,
+  plane: selectedPlaneSpec().id,
+  ownedPlanes: [...ownedPlanes],
+  upgrades: { ...planeUpgradeLevels },
+  contract: pilotContract ? { ...pilotContract } : null
 });
 window.__cityWorldInfo = (step = 40) => {
   const waterBox = new THREE.Box3();
@@ -9512,6 +12128,107 @@ window.__cityPerfCpu = (frames = 60) => {
   for (let i = 0; i < frames; i++) update(1 / 60);
   return +((performance.now() - started) / frames).toFixed(2);
 };
+// Draw-call and geometry telemetry, so render-cost changes are measured rather
+// than guessed. Call it after a frame to read that frame's counters.
+window.__cityVisible = (name, visible = true) => {
+  let count = 0;
+  cityRoot?.traverse((object) => {
+    if (!object.name || !object.name.includes(name)) return;
+    object.visible = !!visible;
+    count++;
+  });
+  return count;
+};
+window.__cityFreeze = (frozen = true) => {
+  paused = !!frozen;
+  if (paused) Object.keys(keys).forEach((key) => { keys[key] = false; });
+  return paused;
+};
+window.__cityCamera = (x, y, z, tx, ty, tz) => {
+  camera.position.set(x, y, z);
+  camera.lookAt(tx, ty, tz);
+  camera.updateProjectionMatrix();
+  return camera.position.toArray().map((value) => +value.toFixed(1));
+};
+window.__cityWeather = () => {
+  const wind = flightWindAt();
+  return {
+  wind: flightWindLabel(),
+  windFromDeg: Math.round(((wind.from * 180 / Math.PI) + 360) % 360) % 360,
+  windKt: +(Math.hypot(wind.x, wind.z) * 1.944).toFixed(1),
+  clouds: cityCloudBanks.length,
+  cloudVisible: cityCloudBanks.filter((bank) => bank.visible).length,
+  haze: +cityCloudHaze.toFixed(3),
+  windsocks: cityWindsocks.map((entry) => ({
+    worldX: +entry.pivot.getWorldPosition(new THREE.Vector3()).x.toFixed(1),
+    worldZ: +entry.pivot.getWorldPosition(new THREE.Vector3()).z.toFixed(1),
+    yaw: +entry.pivot.rotation.y.toFixed(2),
+    droop: +(-(entry.sock.rotation.z + Math.PI / 2)).toFixed(2),
+    visible: entry.pivot.visible && entry.pivot.parent?.visible !== false
+  })),
+  papi: papiState ? {
+    strip: papiState.site.name,
+    angle: +papiState.angle.toFixed(2),
+    whites: papiState.whites,
+    distance: Math.round(papiState.distance)
+  } : null,
+  chartOpen: flightChartOpen
+  };
+};
+window.__cityCloudBanks = () => cityCloudBanks.map((bank) => ({
+  x: +bank.position.x.toFixed(0), y: +bank.position.y.toFixed(0), z: +bank.position.z.toFixed(0),
+  visible: bank.visible, tris: cityMeshTriangles(bank.geometry)
+}));
+window.__cityPapiAnchor = () => papiUnit ? {
+  visible: papiUnit.group.visible,
+  position: papiUnit.group.position.toArray().map((value) => +value.toFixed(1)),
+  colors: papiUnit.lights.map((light) => '#' + light.material.color.getHexString())
+} : null;
+window.__cityFlightLod = (force = 'auto') => {
+  cityFlightLodOverride = force === 'auto' ? null : !!force;
+  if (cityFlightLodOverride !== null) applyCityFlightLod(cityFlightLodOverride);
+  let prepared = 0, originalTris = 0, simplifiedTris = 0, viaMeshopt = 0, viaGrid = 0;
+  let big = 0, interleaved = 0, multiGroup = 0, noIndex = 0, arrayMaterial = 0;
+  for (const tile of cityRenderTiles) {
+    for (const mesh of tile.meshes) {
+      if (cityMeshTriangles(mesh.geometry) >= CITY_FLIGHT_LOD_MIN_TRIS) {
+        big++;
+        if (mesh.geometry.attributes.position?.isInterleavedBufferAttribute) interleaved++;
+        if ((mesh.geometry.groups?.length || 0) > 1) multiGroup++;
+        if (!mesh.geometry.index) noIndex++;
+        if (Array.isArray(mesh.material)) arrayMaterial++;
+      }
+      const lod = mesh.userData.cityFlightLod;
+      if (!lod) continue;
+      prepared++;
+      if (lod.method === 'grid') viaGrid++; else viaMeshopt++;
+      originalTris += cityMeshTriangles(lod.original);
+      simplifiedTris += cityMeshTriangles(lod.simplified);
+    }
+  }
+  return { override: cityFlightLodOverride, active: cityFlightLodActive, queued: cityFlightLodQueue.length, prepared, meshopt: !!meshoptSimplifier, viaMeshopt, viaGrid, originalTris: Math.round(originalTris), simplifiedTris: Math.round(simplifiedTris), format: { big, interleaved, multiGroup, noIndex, arrayMaterial } };
+};
+window.__cityRenderInfo = () => {
+  const info = renderer.info;
+  let cityMeshes = 0, cityVisible = 0;
+  const materials = new Set();
+  if (cityRoot?.traverse) cityRoot.traverse((object) => {
+    if (!object.isMesh) return;
+    cityMeshes++;
+    if (object.visible) cityVisible++;
+    const list = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of list) if (material) materials.add(material.uuid);
+  });
+  return {
+    calls: info.render.calls,
+    triangles: info.render.triangles,
+    pixelRatio: renderPixelRatio,
+    buffer: [renderer.domElement.width, renderer.domElement.height],
+    shadows: renderer.shadowMap.enabled,
+    memory: { geometries: info.memory.geometries, textures: info.memory.textures },
+    city: { meshes: cityMeshes, visibleMeshes: cityVisible, materials: materials.size }
+  };
+};
 
 // Deterministic step-through used by the automated collision checks. It feeds
 // the real update loop fixed 1/60 s frames without touching game rules.
@@ -9523,4 +12240,36 @@ window.__cityTest = (seconds, controls = {}) => {
   for (let i = 0; i < count; i++) update(1 / 60);
   Object.assign(keys, saved);
   return window.__cityDebug();
+};
+
+// Model-pack telemetry: which supplied GLBs loaded, and the footprint each one
+// was fitted into, so the fit can be checked without eyeballing the chase view.
+window.__cityModelPack = () => {
+  const describe = (object) => {
+    const box = modelLocalBox(object);
+    if (!box || box.isEmpty()) return null;
+    const size = box.getSize(new THREE.Vector3());
+    return {
+      size: [+size.x.toFixed(2), +size.y.toFixed(2), +size.z.toFixed(2)],
+      minY: +box.min.y.toFixed(2),
+      maxY: +box.max.y.toFixed(2)
+    };
+  };
+  return {
+    files: { ...modelPack.files },
+    loaded: Object.keys(modelPack.aircraft),
+    airportLoaded: !!modelPack.airport,
+    plane: cityPlaneRig?.userData.suppliedModel ? describe(cityPlaneRig.userData.suppliedModel) : null,
+    standIn: cityPlaneRig ? describe(cityPlaneRig) : null,
+    airportsWithModel: cityIntlAirports.filter((airport) => airport.suppliedModel).length,
+    airport: (() => {
+      const first = cityIntlAirports.find((airport) => airport.suppliedModel);
+      if (!first) return null;
+      return {
+        model: describe(first.suppliedModel),
+        cluster: describe(first.terminalCluster),
+        world: first.group ? first.group.position.toArray().map((value) => +value.toFixed(1)) : null
+      };
+    })()
+  };
 };
