@@ -225,8 +225,12 @@ function handleMessage(client, topic, payload) {
   peer.pitch = Number.isFinite(data.pi) ? Math.max(-1.2, Math.min(1.2, data.pi)) : 0;
   peer.roll = Number.isFinite(data.ro) ? Math.max(-1.6, Math.min(1.6, data.ro)) : 0;
   peer.speed = Number.isFinite(data.sp) ? Math.max(0, Math.min(200, data.sp)) : 0;
-  peer.grounded = data.g === 1;
-  peer.seenAt = performance.now();
+      peer.grounded = data.g === 1;
+    // w: 1 means this pilot is out of the aircraft and walking. m is the id of
+    // the pilot they are riding with, or empty when they fly their own aircraft.
+    peer.walking = data.w === 1;
+    peer.riding = String(data.m || '').slice(0, 16);
+    peer.seenAt = performance.now();
   net.peers.set(id, peer);
   if (isNew && net.handlers.peer) net.handlers.peer(peer);
 }
@@ -410,7 +414,9 @@ export function netPublish(state, now = performance.now()) {
     pi: Math.round(state.pitch * 1000) / 1000,
     ro: Math.round(state.roll * 1000) / 1000,
     sp: Math.round(state.speed * 10) / 10,
-    g: state.grounded ? 1 : 0
+    g: state.grounded ? 1 : 0,
+    w: state.walking ? 1 : 0,
+    m: state.riding ? String(state.riding).slice(0, 16) : ''
   });
   let sent = false;
   for (const url of net.online) {

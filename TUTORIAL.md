@@ -84,6 +84,11 @@ On the ground, press E to step out of your aircraft. Walk with WASD. Walk to
 another pilot's aircraft in your online room and press E to ride in it. Press E
 again to step out, but only when that pilot is stopped on the ground.
 
+You can see the other pilots of your room. A pilot on foot shows as a walking
+figure with a name tag over the head. When someone rides in your aircraft, you see
+them beside you in the cabin, with their name tag, and the room line says
+**ABOARD: name**.
+
 ## During a flight
 
 - The panel under the instruments shows the nearest strip, your distance to it

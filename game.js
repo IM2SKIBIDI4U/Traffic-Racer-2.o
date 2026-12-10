@@ -4,7 +4,7 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
-import { net, netConnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers } from './multiplayer.js?v=4';
+import { net, netConnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers } from './multiplayer.js?v=5';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.
@@ -10733,6 +10733,84 @@ function removeMultiplayerRig(id) {
 
 function clearMultiplayerRigs() {
   for (const id of [...multiplayerRigs.keys()]) removeMultiplayerRig(id);
+  for (const id of [...multiplayerWalkers.keys()]) removePeerWalker(id);
+  for (const id of [...multiplayerRiders.keys()]) removePeerRider(id);
+}
+
+// --- pilots on foot and riders -------------------------------------------------
+// A pilot out of the aircraft publishes the walker's position, so the others see
+// a person on the apron instead of an aircraft that never moves. A pilot riding
+// in someone else's aircraft publishes that pilot's id, so the owner sees who is
+// sitting beside them.
+const multiplayerWalkers = new Map();
+const multiplayerRiders = new Map();
+
+function peerNameLabel(peer) {
+  const label = multiplayerLabel(peer.name);
+  // The walker is drawn at 0.33 scale, so the tag is sized up to stay readable
+  // from the apron instead of shrinking to a smudge.
+  label.scale.set(13, 3.25, 1);
+  label.position.set(0, 5.4, 0);
+  label.userData.name = peer.name;
+  return label;
+}
+
+function createPeerWalker(peer) {
+  const walker = createCityAvatar();
+  walker.name = 'multiplayer_walker';
+  walker.add(peerNameLabel(peer));
+  return walker;
+}
+
+function removePeerWalker(id) {
+  const walker = multiplayerWalkers.get(id);
+  if (!walker) return;
+  scene.remove(walker);
+  walker.traverse((object) => {
+    if (!object.isSprite) return;
+    object.material?.map?.dispose?.();
+    object.material?.dispose?.();
+  });
+  multiplayerWalkers.delete(id);
+}
+
+function updateWalkerName(id, peer) {
+  const walker = multiplayerWalkers.get(id);
+  if (!walker) return;
+  const label = walker.children.find((child) => child.isSprite);
+  if (label?.userData.name === peer.name) return;
+  const fresh = peerNameLabel(peer);
+  if (label) walker.remove(label);
+  walker.add(fresh);
+}
+
+function createPeerRider(peer) {
+  if (!cityPlaneRig) return null;
+  const rider = createCityAvatar();
+  scene.remove(rider);
+  rider.name = 'multiplayer_rider';
+  // A seat beside the pilot: right side, just behind the front seats.
+  rider.position.set(0.34, 0.62, 0.0);
+  rider.rotation.set(0, 0, 0);
+  // The tag floats above the aircraft, where the pilot can read it from the
+  // chase view; the body itself sits in the cabin beside the pilot.
+  const label = peerNameLabel(peer);
+  label.position.set(0, 13.3, 0);
+  rider.add(label);
+  cityPlaneRig.add(rider);
+  return rider;
+}
+
+function removePeerRider(id) {
+  const rider = multiplayerRiders.get(id);
+  if (!rider) return;
+  rider.parent?.remove(rider);
+  rider.traverse((object) => {
+    if (!object.isSprite) return;
+    object.material?.map?.dispose?.();
+    object.material?.dispose?.();
+  });
+  multiplayerRiders.delete(id);
 }
 
 function ensureMultiplayerHud() {
@@ -10751,13 +10829,17 @@ function updateMultiplayerHud() {
   if (!show) return;
   const title = document.createElement('b');
   const seated = Math.min(MULTIPLAYER_CAPACITY, net.peers.size + 1);
+  const aboard = [...net.peers.values()].filter((peer) => peer.riding === net.id).map((peer) => peer.name);
   title.textContent = net.status === 'online'
-    ? '◎ ' + multiplayerRoomLabel() + ' · ' + seated + '/' + MULTIPLAYER_CAPACITY + ' PILOTS'
+    ? '◎ ' + multiplayerRoomLabel() + ' · ' + seated + '/' + MULTIPLAYER_CAPACITY + ' PILOTS' +
+      (aboard.length ? ' · ABOARD ' + aboard.join(', ') : '')
     : net.status === 'connecting' ? '◎ ' + multiplayerRoomLabel() + ' · CONNECTING'
     : '◎ ' + multiplayerRoomLabel() + ' · ' + (net.error || 'OFFLINE');
   const detail = document.createElement('span');
-  const names = [...net.peers.values()].map((peer) => peer.name).slice(0, 4).join(' · ');
-  detail.textContent = (net.status === 'online' ? multiplayerName : 'CALLSIGN ' + multiplayerName) + (names ? ' · ' + names : '');
+  const peers = [...net.peers.values()];
+  const names = peers.map((peer) => peer.name + (peer.walking ? ' (ON FOOT)' : '')).slice(0, 3).join(' · ');
+  detail.textContent = (net.status === 'online' ? multiplayerName : 'CALLSIGN ' + multiplayerName) +
+    (names ? ' · ' + names : '');
   hud.replaceChildren(title, detail);
 }
 
@@ -10817,6 +10899,8 @@ function ensureMultiplayerConnection() {
       },
       gone(peer) {
         removeMultiplayerRig(peer.id);
+        removePeerWalker(peer.id);
+        removePeerRider(peer.id);
         if (flightModeActive) showCityHint(peer.name + ' LEFT THE ROOM', 2000);
         syncMultiplayerSettings();
       },
@@ -10934,7 +11018,21 @@ function showServersPage() {
 
 function updateMultiplayer(dt) {
   const now = performance.now();
-  if (flightModeActive && cityPlaneRig) {
+  if (cityOnFoot && cityAvatar) {
+    // A walking pilot publishes the person, not the aircraft that stays parked.
+    netPublish({
+      x: cityAvatar.position.x,
+      y: cityAvatar.position.y,
+      z: cityAvatar.position.z,
+      h: cityFootHeading,
+      pitch: 0,
+      roll: 0,
+      speed: 0,
+      grounded: true,
+      walking: true,
+      riding: ''
+    }, now);
+  } else if (flightModeActive && cityPlaneRig) {
     netPublish({
       x: cityPlaneRig.position.x,
       y: cityPlaneRig.position.y,
@@ -10943,7 +11041,9 @@ function updateMultiplayer(dt) {
       pitch: planePitch,
       roll: planeRoll,
       speed: planeSpeedMps,
-      grounded: planeGrounded
+      grounded: planeGrounded,
+      walking: false,
+      riding: passengerPeerId || ''
     }, now);
   }
   netTick(now);
@@ -10955,6 +11055,9 @@ function updateMultiplayer(dt) {
     rig.visible = flightModeActive;
     const peer = net.peers.get(id);
     if (!peer) continue;
+    // A pilot on foot leaves the aircraft where it is parked: the walker below
+    // moves instead, so the empty aircraft must not chase the person.
+    if (peer.walking) continue;
     const dx = peer.x - rig.position.x;
     const dz = peer.z - rig.position.z;
     if (dx * dx + dz * dz > 160000) {
@@ -10967,6 +11070,48 @@ function updateMultiplayer(dt) {
     rig.rotation.y = wrapAngle(rig.rotation.y + wrapAngle(peer.h - rig.rotation.y) * attitudeBlend);
     rig.rotation.x += (-peer.pitch - rig.rotation.x) * attitudeBlend;
     rig.rotation.z += (-peer.roll - rig.rotation.z) * attitudeBlend;
+  }
+  // Pilots out of their aircraft are drawn as people, with their callsign above.
+  for (const [id, peer] of net.peers) {
+    let walker = multiplayerWalkers.get(id);
+    if (!peer.walking) {
+      if (walker) removePeerWalker(id);
+      continue;
+    }
+    if (!walker) {
+      walker = createPeerWalker(peer);
+      multiplayerWalkers.set(id, walker);
+    }
+    updateWalkerName(id, peer);
+    walker.visible = flightModeActive;
+    const wx = peer.x - walker.position.x;
+    const wz = peer.z - walker.position.z;
+    if (wx * wx + wz * wz > 160000) {
+      walker.position.set(peer.x, peer.y, peer.z);
+    } else {
+      walker.position.x += wx * blend;
+      walker.position.y += (peer.y - walker.position.y) * blend;
+      walker.position.z += wz * blend;
+    }
+    walker.rotation.y = wrapAngle(walker.rotation.y + wrapAngle(peer.h - walker.rotation.y) * attitudeBlend);
+  }
+  // Pilots riding in my aircraft sit beside me with their callsign above them.
+  for (const [id, peer] of net.peers) {
+    const ridingWithMe = peer.riding && peer.riding === net.id && cityPlaneRig;
+    if (ridingWithMe) {
+      if (!multiplayerRiders.has(id)) {
+        const rider = createPeerRider(peer);
+        if (rider) {
+          multiplayerRiders.set(id, rider);
+          showCityHint(peer.name + ' IS RIDING WITH YOU', 3400);
+          playTone(720, 0.1, 'sine', 0.035);
+        }
+      }
+      const rider = multiplayerRiders.get(id);
+      if (rider) rider.visible = true;
+    } else if (multiplayerRiders.has(id)) {
+      removePeerRider(id);
+    }
   }
   if (now - multiplayerHudTimer > 500) {
     multiplayerHudTimer = now;
@@ -13162,6 +13307,16 @@ window.__crashRagdoll = () => ({
     y: +cityPlaneRig.position.y.toFixed(2),
     z: +cityPlaneRig.position.z.toFixed(2)
   } : null
+});
+// Who is drawn on foot, and who is drawn inside my aircraft.
+window.__mpPeople = () => ({
+  walkers: [...multiplayerWalkers.entries()].map(([id, walker]) => ({
+    id, name: walker.children.find((child) => child.isSprite)?.userData.name || '',
+    x: +walker.position.x.toFixed(1), y: +walker.position.y.toFixed(1), z: +walker.position.z.toFixed(1),
+    visible: walker.visible
+  })),
+  riders: [...multiplayerRiders.keys()],
+  peers: [...net.peers.values()].map((peer) => ({ name: peer.name, walking: peer.walking, riding: peer.riding }))
 });
 window.__cityPax = () => ({
   riding: passengerPeerId,
