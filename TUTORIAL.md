@@ -53,6 +53,10 @@ The touchdown is graded in feet per minute of sink:
 One bounce is allowed. A large sideways slide on touchdown scrapes a wingtip.
 Press F to reset to the runway and try again.
 
+A crash no longer snaps you back to the runway at once. The aircraft stops where
+it hit and your pilot is thrown clear and tumbles on the ground. When the body
+comes to rest, the flight restarts on the runway.
+
 ## Online rooms
 
 Every flight is online. **Servers** on the main menu lists eight public rooms,

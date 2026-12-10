@@ -10455,6 +10455,7 @@ function updateFlightNav() {
   fields.navVisited.textContent = 'ISLANDS ' + cityVisitedIslands.size + '/' + cityIslands.length;
 }
 function resetAircraftToRunway(spawnOverride = null) {
+  clearFlightCrashRagdoll();
   if (!cityPlaneRig) return;
   const spawn = spawnOverride || cityAirport?.spawn;
   if (!spawn) return;
@@ -10497,9 +10498,131 @@ function resetAircraftToRunway(spawnOverride = null) {
   citySpeedMps = 0;
   actualSpeed = 0;
 }
-function crashCityAircraft(reason) {
-  cameraShake = Math.max(cameraShake, 1.1);
-  playTone(110, 0.4, 'sawtooth', 0.07);
+// --- crash ragdoll -----------------------------------------------------------
+// A crash no longer snaps the aircraft back to the runway. The wreck stays where
+// it hit and the pilot is thrown clear, tumbling and bouncing on the ground. When
+// the body comes to rest, the flight restarts on the runway as before, so the
+// contract and the training still survive a crash.
+let flightCrashRagdoll = null;
+const CRASH_GRAVITY = 22;
+
+function clearFlightCrashRagdoll() {
+  if (!flightCrashRagdoll) return;
+  if (flightCrashRagdoll.body) scene.remove(flightCrashRagdoll.body);
+  flightCrashRagdoll = null;
+}
+
+function startFlightCrashRagdoll(reason) {
+  const rig = cityPlaneRig;
+  if (!rig) return false;
+  const body = createCityAvatar();
+  const heading = planeHeading;
+  const forwardX = Math.sin(heading);
+  const forwardZ = Math.cos(heading);
+  // A fast arrival throws the body further than a slow one, but never so far
+  // that the camera loses it.
+  const launch = THREE.MathUtils.clamp(Math.abs(planeSpeedMps) * 0.32, 4, 12);
+  const floorY = citySafeGroundY(rig.position.x, rig.position.z);
+  body.position.set(
+    rig.position.x + forwardX * 1.5,
+    Math.max(floorY + 1.4, rig.position.y + 0.4),
+    rig.position.z + forwardZ * 1.5
+  );
+  body.rotation.set(0, heading, 0);
+  flightCrashRagdoll = {
+    body,
+    reason,
+    velocity: new THREE.Vector3(forwardX * launch, 6.4, forwardZ * launch),
+    spin: new THREE.Vector3((Math.random() - 0.5) * 11, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 11),
+    cameraAngle: heading + Math.PI * 0.78,
+    elapsed: 0,
+    restTime: 0,
+    grounded: false
+  };
+  // Freeze the aircraft at the impact point and tip the wreck over.
+  planeSpeedMps = 0;
+  planeTas = 0;
+  planeGs = 0;
+  planeVerticalSpeed = 0;
+  planeVelX = 0;
+  planeVelZ = 0;
+  planeGrounded = true;
+  planeStalled = false;
+  rig.rotation.x = -planePitch + 0.32;
+  rig.rotation.z = -planeRoll + 0.72;
+  // Cut straight to the crash view. A slow camera swing would let the body
+  // leave the frame before the shot settles.
+  const focusX = (body.position.x + rig.position.x) * 0.5;
+  const focusZ = (body.position.z + rig.position.z) * 0.5;
+  const focusY = Math.max(body.position.y, rig.position.y) + 0.3;
+  camera.position.set(
+    focusX + Math.sin(flightCrashRagdoll.cameraAngle) * 7.4,
+    focusY + 3.2,
+    focusZ + Math.cos(flightCrashRagdoll.cameraAngle) * 7.4
+  );
+  camera.up.set(0, 1, 0);
+  camera.lookAt(focusX, focusY, focusZ);
+  showCityHint('CRASH · ' + reason + ' · PILOT EJECTED', 2600);
+  return true;
+}
+
+function updateFlightCrashRagdoll(dt) {
+  const state = flightCrashRagdoll;
+  if (!state) return;
+  state.elapsed += dt;
+  const body = state.body;
+  const restY = citySafeGroundY(body.position.x, body.position.z);
+  if (!state.grounded) {
+    state.velocity.y -= CRASH_GRAVITY * dt;
+    body.position.addScaledVector(state.velocity, dt);
+    body.rotation.x += state.spin.x * dt;
+    body.rotation.y += state.spin.y * dt;
+    body.rotation.z += state.spin.z * dt;
+    if (body.position.y <= restY) {
+      body.position.y = restY;
+      if (state.velocity.y < -2.4) {
+        // One hard bounce, then the body slides to a stop.
+        state.velocity.y *= -0.28;
+        state.velocity.x *= 0.5;
+        state.velocity.z *= 0.5;
+        state.spin.multiplyScalar(0.5);
+        cameraShake = Math.max(cameraShake, 0.22);
+      } else {
+        state.grounded = true;
+        state.velocity.set(0, 0, 0);
+        state.spin.set(0, 0, 0);
+      }
+    }
+  } else {
+    body.position.y = restY;
+    // Lie face down with the feet on the ground.
+    body.rotation.x = THREE.MathUtils.damp(body.rotation.x, -Math.PI * 0.5, 6, dt);
+    body.rotation.z = THREE.MathUtils.damp(body.rotation.z, 0, 6, dt);
+    state.restTime += dt;
+  }
+  // A fixed side view of the crash keeps the wreck and the tumbling body in
+  // frame whatever camera mode the pilot was using.
+  const wreck = cityPlaneRig ? cityPlaneRig.position : body.position;
+  const focusX = (body.position.x + wreck.x) * 0.5;
+  const focusZ = (body.position.z + wreck.z) * 0.5;
+  const focusY = Math.max(body.position.y, wreck.y) + 0.3;
+  const desiredX = focusX + Math.sin(state.cameraAngle) * 7.4;
+  const desiredZ = focusZ + Math.cos(state.cameraAngle) * 7.4;
+  const blend = 1 - Math.exp(-10 * dt);
+  camera.position.x += (desiredX - camera.position.x) * blend;
+  camera.position.y += (focusY + 3.2 - camera.position.y) * blend;
+  camera.position.z += (desiredZ - camera.position.z) * blend;
+  camera.up.set(0, 1, 0);
+  camera.lookAt(focusX, focusY, focusZ);
+  updateMultiplayer(dt);
+  if (state.restTime > 0.85 || state.elapsed > 4.2) finishFlightCrashRagdoll();
+}
+
+function finishFlightCrashRagdoll() {
+  const state = flightCrashRagdoll;
+  if (!state) return;
+  const reason = state.reason;
+  clearFlightCrashRagdoll();
   resetAircraftToRunway();
   if (tutorialActive) {
     setTutorialStep(0);
@@ -10509,6 +10632,15 @@ function crashCityAircraft(reason) {
   // The contract survives a crash: the destination is still the destination,
   // and the flight restarts from the city runway.
   showCityHint('CRASH · ' + reason + ' · BACK TO THE RUNWAY', 3800);
+}
+
+function crashCityAircraft(reason) {
+  cameraShake = Math.max(cameraShake, 1.1);
+  playTone(110, 0.4, 'sawtooth', 0.07);
+  // One ragdoll per crash: a second report while the body is still moving is
+  // ignored, so the wreck and the throw are not restarted every frame.
+  if (flightCrashRagdoll) return;
+  startFlightCrashRagdoll(reason);
 }
 // --- multiplayer -------------------------------------------------------------
 // Multiplayer is the only mode, so the game always joins a room. Public rooms are
@@ -11780,6 +11912,9 @@ function steeredBank(steer) {
 function updateCityAircraft(dt, stats) {
   const rig = cityPlaneRig;
   if (!rig) { cityPilotedKind = 'car'; return; }
+  // While the pilot is tumbling, the aircraft is a stationary wreck: nothing on
+  // the flight controls answers until the body comes to rest.
+  if (flightCrashRagdoll) { updateFlightCrashRagdoll(dt); return; }
   if (hitCooldown > 0) hitCooldown -= dt;
   const steer = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
   const pitchInput = (keys.pitchUp ? 1 : 0) - (keys.pitchDown ? 1 : 0);
@@ -13009,6 +13144,25 @@ window.__openSkyNet = () => ({
   rigs: multiplayerRigs.size
 });
 // Walk-around and ride-along state: who is beside you and who you are riding in.
+// Crash ragdoll state, and a way to force a crash for testing.
+window.__crashTest = (reason) => { crashCityAircraft(reason || 'TEST CRASH'); return true; };
+window.__crashRagdoll = () => ({
+  active: Boolean(flightCrashRagdoll),
+  grounded: flightCrashRagdoll ? flightCrashRagdoll.grounded : null,
+  elapsed: flightCrashRagdoll ? +flightCrashRagdoll.elapsed.toFixed(2) : null,
+  body: flightCrashRagdoll ? {
+    x: +flightCrashRagdoll.body.position.x.toFixed(2),
+    y: +flightCrashRagdoll.body.position.y.toFixed(2),
+    z: +flightCrashRagdoll.body.position.z.toFixed(2),
+    rx: +flightCrashRagdoll.body.rotation.x.toFixed(2)
+  } : null,
+  wreck: cityPlaneRig ? {
+    visible: cityPlaneRig.visible,
+    x: +cityPlaneRig.position.x.toFixed(2),
+    y: +cityPlaneRig.position.y.toFixed(2),
+    z: +cityPlaneRig.position.z.toFixed(2)
+  } : null
+});
 window.__cityPax = () => ({
   riding: passengerPeerId,
   onFoot: cityOnFoot,
