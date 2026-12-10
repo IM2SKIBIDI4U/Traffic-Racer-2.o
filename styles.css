@@ -13,6 +13,26 @@
 .health-heading,.health-meter{display:none}
 .settings-card{max-height:90dvh;overflow:auto}.quality-select{min-width:105px;padding:9px 12px;border:1px solid #75e4ef66;border-radius:22px;background:#0d202b;color:#d9fbff;font:800 10px 'DM Sans',sans-serif;letter-spacing:.08em;cursor:pointer}.quality-select:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 
+/* --- training -------------------------------------------------------------- */
+.training-card{max-height:90dvh;overflow:auto}
+.training-list{margin:0 0 14px;padding:0;list-style:none;display:grid;gap:7px}
+.training-list li{display:grid;gap:2px;padding:9px 12px;border:1px solid #d5f3ff22;border-radius:10px;background:#ffffff06}
+.training-list b{font:800 12px 'Barlow Condensed',sans-serif;letter-spacing:.09em;color:#dff8ff}
+.training-list small{color:#9fb6c0;font-size:11px;line-height:1.45}
+.tutorial-card{position:fixed;top:58px;left:50%;transform:translateX(-50%);z-index:47;width:min(390px,calc(100vw - 20px));padding:11px 14px 12px;border:1px solid #9bd9ff45;border-radius:14px;background:rgba(6,18,30,.9);box-shadow:0 16px 40px #0007;backdrop-filter:blur(10px);font-family:'Barlow Condensed','Arial Narrow',Arial,sans-serif;pointer-events:none}
+.tutorial-card.hidden{display:none}
+.tutorial-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tutorial-head span{font-size:10px;letter-spacing:2px;color:#8fb8c9}
+.tutorial-skip{padding:5px 10px;border:1px solid #d5f3ff3a;border-radius:999px;background:#ffffff0b;color:#bcdbe6;font:700 9px 'DM Sans',sans-serif;letter-spacing:.14em;cursor:pointer;pointer-events:auto}
+.tutorial-skip:hover{background:#ffffff1c}
+.tutorial-title{display:block;margin:5px 0 3px;font-size:23px;line-height:1;letter-spacing:1.5px;color:#eaf7ff}
+.tutorial-text{margin:0 0 9px;color:#a9c6d2;font:500 11px/1.45 'DM Sans',sans-serif}
+.tutorial-meter{height:5px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden}
+.tutorial-meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,#38d6a6,#8be0ff);transition:width .1s linear}
+.tutorial-live{display:block;margin-top:7px;color:#8be0ff;font-size:11px;letter-spacing:1.4px;font-variant-numeric:tabular-nums}
+body.paused #tutorial-card,body.flight-chart-open #tutorial-card{display:none!important}
+@media(max-width:720px){.tutorial-card{top:174px;padding:9px 10px}.tutorial-title{font-size:19px}.tutorial-text{font-size:10px}}
+
 /* --- navigation chart ------------------------------------------------------ */
 .flight-chart{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:18px;background:radial-gradient(120% 90% at 50% 0%,#0b2231f2,#04101af7 70%);backdrop-filter:blur(10px)}
 .flight-chart.hidden{display:none}

@@ -1,0 +1,70 @@
+# Open Sky — tutorial
+
+A guided first flight is built into the game. On the main menu, press
+**Training**, then **Start training**. One step shows on screen at a time, and
+it waits until you do the step. Finish all seven steps and you get 500 credits.
+
+You can also read the steps here and fly them on your own from **Start flight**.
+
+## Controls
+
+| Key | Action |
+| --- | --- |
+| W / S | Throttle up / down |
+| ↓ / ↑ | Nose up / nose down |
+| A / D | Bank left / right |
+| Q / E | Rudder left / right |
+| Z / X | Flaps up / down (0°, 10°, 20°, 30°) |
+| G | Landing gear |
+| , / . | Trim nose up / nose down |
+| Space | Wheel brake (ground only) |
+| Shift | Boost |
+| R | Reverse thrust (ground only) |
+| F | Reset the aircraft to the runway |
+| C | Camera |
+| M | Navigation chart |
+| Esc | Pause |
+
+On a phone, the same actions are on the touch buttons.
+
+## The seven training steps
+
+1. **Flaps 10°** — press Z. Flaps add lift at low speed.
+2. **Full power** — hold W until the throttle reads 80%.
+3. **Rotate at 52 kt** — hold ↓ to raise the nose. The wheels leave the runway
+   near 55 kt.
+4. **Climb to 1,500 ft** — hold the climb, then tap the nose down to hold the
+   height.
+5. **Turn 60°** — bank with D, watch the heading, then level with A.
+6. **Approach** — power under 50% with S, flaps 20° with Z, then descend below
+   900 ft.
+7. **Touchdown** — line up with a strip and let it settle.
+
+## Landing well
+
+The touchdown is graded in feet per minute of sink:
+
+- under 180 fpm — greased
+- under 400 fpm — smooth
+- under 630 fpm — firm
+- above that — hard, and past about 1,000 fpm the gear fails
+
+One bounce is allowed. A large sideways slide on touchdown scrapes a wingtip.
+Press F to reset to the runway and try again.
+
+## Online rooms
+
+Every flight is online. **Servers** on the main menu lists eight public rooms,
+ALPHA to HOTEL, each with ten seats. You can also create a private room with a
+name and a password, or join one. Only pilots who type the same name and
+password join the same room.
+
+Your callsign in the room is set in **Settings**.
+
+## During a flight
+
+- The panel under the instruments shows the nearest strip, your distance to it
+  and the wind.
+- Your contract sits at the top left. Land at the named strip to get paid.
+- Press M, or tap the minimap, for the chart of all the strips.
+- Press Esc and **Main menu** to stop flying.

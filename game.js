@@ -6874,7 +6874,10 @@ if (key === 'r') {
 if (key === 'f' && running && cityWorldReady && !event.repeat) {
   if (flightModeActive) {
     resetAircraftToRunway();
-    showCityHint('AIRCRAFT RESET TO THE RUNWAY', 2600);
+    // A reset puts the flaps, throttle and gear back to their runway values, so
+    // the training steps have to start again from the first one.
+    if (tutorialActive) setTutorialStep(0);
+    else showCityHint('AIRCRAFT RESET TO THE RUNWAY', 2600);
   } else if (cityOnFoot) {
     if (!tryBoardCitySpecialVehicle()) {
       if (cityParkedCar && cityAvatar && cityAvatar.position.distanceTo(cityParkedCar.position) < 7) enterCityVehicle(cityParkedCar);
@@ -10037,6 +10040,189 @@ function setFlightHudVisible(visible) {
   ensureFlightHud();
   flightHud.classList.toggle('hidden', !visible);
 }
+
+// --- training flight ---------------------------------------------------------
+// A guided first flight. The card shows one step at a time and advances only
+// when the pilot does the step, so training cannot be clicked through. Every
+// step reads the same flight state the instruments use.
+let tutorialActive = false;
+let tutorialStep = -1;
+let tutorialRequested = false;
+let tutorialCard = null;
+let tutorialCardFields = {};
+let tutorialHeadingRef = 0;
+let tutorialAirborneSeen = false;
+function tutorialAltitudeFt() {
+  return Math.max(0, planeAltitude - CITY_SEA_LEVEL) * 3.28084;
+}
+function tutorialTurnedDegrees() {
+  return Math.abs(wrapAngle(planeHeading - tutorialHeadingRef)) * 180 / Math.PI;
+}
+const TUTORIAL_STEPS = [
+  {
+    title: 'FLAPS 10\u00B0',
+    text: 'Press Z, or the FLAPS button on a phone. Flaps add lift at low speed.',
+    value: () => planeFlaps * 30,
+    target: 10,
+    live: () => 'FLAPS ' + Math.round(planeFlaps * 30) + '\u00B0 / 10\u00B0'
+  },
+  {
+    title: 'FULL POWER',
+    text: 'Hold W until the throttle reads 80%. Space is the wheel brake.',
+    value: () => flightThrottle * 100,
+    target: 80,
+    live: () => 'THROTTLE ' + Math.round(flightThrottle * 100) + '% / 80% \u00B7 ' + Math.round(flightIas() * 1.94384) + ' KT'
+  },
+  {
+    title: 'ROTATE AT 52 KT',
+    text: 'At 52 kt hold \u2193 to raise the nose. The wheels leave the runway near 55 kt.',
+    value: () => flightIas() * 1.94384,
+    target: 52,
+    done: () => !planeGrounded && flightIas() * 1.94384 >= 40,
+    live: () => 'SPEED ' + Math.round(flightIas() * 1.94384) + ' KT / 52 KT' + (planeGrounded ? '' : ' \u00B7 AIRBORNE')
+  },
+  {
+    title: 'CLIMB TO 1,500 FT',
+    text: 'Hold the climb, then tap the nose down to stay at 1,500 ft.',
+    value: () => tutorialAltitudeFt(),
+    target: 1500,
+    live: () => 'ALT ' + Math.round(tutorialAltitudeFt()).toLocaleString() + ' FT / 1,500 FT'
+  },
+  {
+    title: 'TURN 60\u00B0',
+    text: 'Bank with D. Watch the heading change, then level the wings with A.',
+    value: () => tutorialTurnedDegrees(),
+    target: 60,
+    live: () => 'TURNED ' + Math.round(tutorialTurnedDegrees()) + '\u00B0 / 60\u00B0'
+  },
+  {
+    title: 'APPROACH',
+    text: 'Press S to bring the power under 50%, Z for flaps 20\u00B0, then descend below 900 ft.',
+    value: () => planeFlaps * 30,
+    target: 20,
+    done: () => planeFlaps * 30 >= 20 && flightThrottle <= 0.5 && tutorialAltitudeFt() <= 900,
+    // Three things have to be true together, so the bar is the average of the
+    // flaps, the power lever and the descent instead of the flaps alone.
+    progress: () => (
+      Math.min(1, planeFlaps * 30 / 20) +
+      Math.min(1, Math.max(0, (0.5 - flightThrottle) / 0.5)) +
+      Math.min(1, Math.max(0, (1500 - tutorialAltitudeFt()) / 600))
+    ) / 3,
+    live: () => 'FLAPS ' + Math.round(planeFlaps * 30) + '\u00B0 \u00B7 THR ' + Math.round(flightThrottle * 100) + '% \u00B7 ALT ' + Math.round(tutorialAltitudeFt()).toLocaleString() + ' FT'
+  },
+  {
+    title: 'TOUCHDOWN',
+    text: 'Line up with a strip and let it settle. Keep a shallow descent and touch down under 5 m/s sink.',
+    value: () => (planeGrounded ? 1 : 0),
+    target: 1,
+    done: () => tutorialAirborneSeen && planeGrounded,
+    live: () => planeGrounded
+      ? 'ON THE GROUND \u00B7 PRESS SPACE TO BRAKE'
+      : 'ALT ' + Math.round(tutorialAltitudeFt()).toLocaleString() + ' FT \u00B7 SINK ' + Math.round(-planeVerticalSpeed * 196.85) + ' FPM'
+  }
+];
+function ensureTutorialCard() {
+  if (tutorialCard) return tutorialCard;
+  tutorialCard = document.createElement('div');
+  tutorialCard.id = 'tutorial-card';
+  tutorialCard.className = 'tutorial-card hidden';
+  tutorialCard.setAttribute('role', 'status');
+  tutorialCard.setAttribute('aria-live', 'polite');
+  tutorialCard.innerHTML =
+    '<div class="tutorial-head"><span id="tutorial-count">TRAINING \u00B7 STEP 1/7</span>' +
+    '<button id="tutorial-skip" class="tutorial-skip" type="button">SKIP</button></div>' +
+    '<b id="tutorial-title" class="tutorial-title">\u2014</b>' +
+    '<p id="tutorial-text" class="tutorial-text"></p>' +
+    '<div class="tutorial-meter"><i id="tutorial-meter-fill"></i></div>' +
+    '<small id="tutorial-live" class="tutorial-live"></small>';
+  document.body.appendChild(tutorialCard);
+  tutorialCard.querySelector('#tutorial-skip').addEventListener('click', () => {
+    endTutorial('TRAINING SKIPPED \u00B7 YOUR CONTRACT IS WAITING');
+  });
+  tutorialCardFields = {
+    count: tutorialCard.querySelector('#tutorial-count'),
+    title: tutorialCard.querySelector('#tutorial-title'),
+    text: tutorialCard.querySelector('#tutorial-text'),
+    fill: tutorialCard.querySelector('#tutorial-meter-fill'),
+    live: tutorialCard.querySelector('#tutorial-live')
+  };
+  return tutorialCard;
+}
+function setTutorialStep(index) {
+  const step = TUTORIAL_STEPS[index];
+  if (!step) return;
+  tutorialStep = index;
+  tutorialHeadingRef = planeHeading;
+  tutorialAirborneSeen = !planeGrounded;
+  ensureTutorialCard().classList.remove('hidden');
+  const fields = tutorialCardFields;
+  if (fields.count) fields.count.textContent = 'TRAINING \u00B7 STEP ' + (index + 1) + '/' + TUTORIAL_STEPS.length;
+  if (fields.title) fields.title.textContent = step.title;
+  if (fields.text) fields.text.textContent = step.text;
+  if (fields.fill) fields.fill.style.width = '0%';
+  if (fields.live) fields.live.textContent = step.live();
+  playTone(520, 0.08, 'sine', 0.04);
+  showCityHint('STEP ' + (index + 1) + ' \u00B7 ' + step.title, 2400);
+}
+function beginTutorial() {
+  if (!flightModeActive) return;
+  tutorialRequested = false;
+  tutorialActive = true;
+  setTutorialStep(0);
+}
+function finishTutorial() {
+  tutorialActive = false;
+  tutorialRequested = false;
+  tutorialStep = -1;
+  tutorialCard?.classList.add('hidden');
+  awardCredits(500);
+  save('tr-tutorial-done', '1');
+  playTone(880, 0.25, 'sine', 0.05);
+  showCityHint('TRAINING COMPLETE \u00B7 +500 CR \u00B7 FOLLOW YOUR CONTRACT ROUTE', 6200);
+}
+function endTutorial(reason) {
+  tutorialActive = false;
+  tutorialRequested = false;
+  tutorialStep = -1;
+  tutorialCard?.classList.add('hidden');
+  if (reason) showCityHint(reason, 3200);
+}
+function updateTutorial() {
+  if (!tutorialActive || !flightModeActive) return;
+  const step = TUTORIAL_STEPS[tutorialStep];
+  if (!step) return;
+  const value = step.value();
+  const fields = tutorialCardFields;
+  if (fields.fill) {
+    const ratio = THREE.MathUtils.clamp(step.progress ? step.progress() : value / step.target, 0, 1);
+    fields.fill.style.width = Math.round(ratio * 100) + '%';
+  }
+  if (fields.live) {
+    const live = step.live();
+    if (fields.live.textContent !== live) fields.live.textContent = live;
+  }
+  if (step.done ? step.done() : value >= step.target) {
+    if (tutorialStep >= TUTORIAL_STEPS.length - 1) finishTutorial();
+    else setTutorialStep(tutorialStep + 1);
+  }
+}
+function showTraining() {
+  if (running) { running = false; paused = false; }
+  updateHealthHudVisibility();
+  const status = $('training-status');
+  if (status) {
+    let done = false;
+    try { done = localStorage.getItem('tr-tutorial-done') === '1'; } catch (e) { done = false; }
+    status.textContent = done
+      ? 'Training complete. Fly it again any time.'
+      : 'Not started. Step one starts on the runway.';
+  }
+  showPage('training-page');
+}
+function startTraining() {
+  tutorialRequested = true;
+  startGame();
+}
 function updateFlightHud() {
   if (!flightHudFields.ias) return;
   // Airspeed is shown as indicated airspeed, the way a real airspeed indicator
@@ -10188,6 +10374,11 @@ function crashCityAircraft(reason) {
   cameraShake = Math.max(cameraShake, 1.1);
   playTone(110, 0.4, 'sawtooth', 0.07);
   resetAircraftToRunway();
+  if (tutorialActive) {
+    setTutorialStep(0);
+    showCityHint('CRASH · ' + reason + ' · TRAINING RESTARTED ON THE RUNWAY', 3800);
+    return;
+  }
   // The contract survives a crash: the destination is still the destination,
   // and the flight restarts from the city runway.
   showCityHint('CRASH · ' + reason + ' · BACK TO THE RUNWAY', 3800);
@@ -10558,10 +10749,12 @@ function enterFlightSim() {
     ? 'CONTRACT · ' + pilotLoadText(pilotContract) + ' → ' + pilotContract.destination + ' · ' + pilotDistanceLabel(pilotContractDistance(pilotContract)) + ' · LAND TO GET PAID'
     : 'CLEARED FOR TAKEOFF';
   showCityHint(job + ' · HOLD W · ROTATE 58 KT · SHIFT BOOST', 6000);
+  if (tutorialRequested) beginTutorial();
   return true;
 }
 function leaveFlightSim() {
   flightModeActive = false;
+  if (tutorialActive || tutorialRequested) endTutorial(null);
   // Never leave the simplified skyline geometry in place for the street view.
   applyCityFlightLod(false);
   closeFlightChart();
@@ -11781,6 +11974,7 @@ function updateCityAircraft(dt, stats) {
   const airspeedFactor = THREE.MathUtils.clamp((flightIas() - 42) / 48, 0, 1);
   $('speed-lines').style.opacity = String(airspeedFactor * 0.22 + (pilotBoostActive ? 0.26 : 0));
   updateFlightHud();
+  updateTutorial();
   updateAudio();
   updateMultiplayer(dt);
 }
@@ -11800,6 +11994,8 @@ $('hangar-fly').addEventListener('click', startGame);
 $('retry-button').addEventListener('click', startGame);
 $('menu-hangar').addEventListener('click', showHangar);
 $('menu-missions').addEventListener('click', showMissions);
+$('menu-training')?.addEventListener('click', showTraining);
+$('training-fly')?.addEventListener('click', startTraining);
 $('missions-fly').addEventListener('click', startGame);
 $('menu-settings').addEventListener('click', showSettings);
 $('pause-button').addEventListener('click', togglePause);
