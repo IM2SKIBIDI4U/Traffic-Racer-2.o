@@ -62,6 +62,13 @@ password join the same room.
 
 Your callsign in the room is set in **Settings**.
 
+The room needs a network that allows a website to open a live connection to a
+server. A school or office proxy can block the usual ports. The game therefore
+opens four connections, and two of them use the normal web port 443, which a
+proxy almost always allows. If the status still says **NO SERVER**, the proxy
+blocks all of them: turn the proxy off, or ask the network staff to allow
+`wss://demo.tbmq.io` and `wss://public.cloud.shiftr.io`.
+
 ## Airports and walking
 
 Every island strip is a small airport: a runway, a taxiway and apron, a

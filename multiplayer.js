@@ -1,5 +1,5 @@
 // --- Open Sky multiplayer rooms ---------------------------------------------
-// Rooms live on a public MQTT broker, so the game has no server to run:
+// Rooms live on public MQTT brokers, so the game has no server to run:
 //   public  opensky/v2/public/<code>
 //   private opensky/v2/private/<code>/<room key>
 // A private room's topic holds a hash of its password, so only pilots who know
@@ -12,17 +12,33 @@
 //
 // A message is data, never an instruction: the receiver reads numbers and a
 // short name, clamps them, and draws an aircraft with them.
-const MQTT_ESM = 'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.esm.js';
+//
+// A school, office or hotel proxy often blocks every port except 80 and 443, so
+// a socket on 8084 or 8884 never opens. The game therefore holds a socket to
+// every broker at once, starting with one that listens on 443. Each pilot sends
+// and listens on all of them, so a pilot whose proxy allows only 443 still meets
+// a pilot on a normal network: they both pass through the 443 broker.
+const MQTT_SOURCES = [
+  'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.esm.js',
+  'https://unpkg.com/mqtt@5.10.1/dist/mqtt.esm.js',
+  'https://esm.sh/mqtt@5.10.1'
+];
+// The first two listen on port 443, the port a proxy almost always allows.
+// The other two are backups for a network that blocks 443 for WebSocket.
 const BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt'
+  { url: 'wss://demo.tbmq.io:443/mqtt', options: { username: 'demo' } },
+  { url: 'wss://public.cloud.shiftr.io:443/mqtt', options: { username: 'public', password: 'public' } },
+  { url: 'wss://broker.emqx.io:8084/mqtt', options: {} },
+  { url: 'wss://broker.hivemq.com:8884/mqtt', options: {} }
 ];
 const ROOT = 'opensky/v2/';
 export const ROOM_CAPACITY = 10;
 const SEND_INTERVAL = 1000 / 12;
 const PEER_TIMEOUT = 6000;
-const FULL_CHECK_MS = 1000;
-const SCAN_MS = 2200;
+const FULL_CHECK_MS = 1200;
+const SCAN_MS = 2600;
+const RETRY_MS = 7000;
+const RETRY_SLOW_MS = 14000;
 
 export const net = {
   status: 'offline',        // offline | connecting | online | error
@@ -37,9 +53,12 @@ export const net = {
   planeId: 'skyhawk',
   capacity: ROOM_CAPACITY,
   peers: new Map(),
-  handlers: { peer: null, gone: null, status: null },
-  client: null,
-  brokerIndex: 0,
+  handlers: { peer: null, gone: null, status: null, hello: null },
+  clients: new Map(),       // broker url -> mqtt client
+  online: new Set(),        // broker urls that are connected now
+  seatTimer: 0,
+  retryTimer: 0,
+  retries: 0,
   lastSend: 0,
   connectToken: 0
 };
@@ -88,122 +107,182 @@ function setStatus(status, error = '') {
   if (net.handlers.status) net.handlers.status(net);
 }
 
-function dropClient() {
-  const client = net.client;
-  net.client = null;
+function closeBroker(url) {
+  const client = net.clients.get(url);
+  net.clients.delete(url);
+  net.online.delete(url);
   if (!client) return;
   client.removeAllListeners?.();
   try { client.end(true); } catch { /* already closed */ }
 }
 
+function dropAllBrokers() {
+  for (const url of [...net.clients.keys()]) closeBroker(url);
+}
+
+function clearTimers() {
+  clearTimeout(net.retryTimer);
+  net.retryTimer = 0;
+  clearTimeout(net.seatTimer);
+  net.seatTimer = 0;
+}
+
 export function netDisconnect() {
   net.connectToken++;
-  dropClient();
+  clearTimers();
+  dropAllBrokers();
   net.peers.clear();
   net.lastSend = 0;
   net.topic = '';
+  net.broker = '';
+  net.retries = 0;
   setStatus('offline');
 }
 
 async function loadMqtt() {
   if (mqttConnect) return mqttConnect;
-  const module = await import(/* @vite-ignore */ MQTT_ESM);
-  mqttConnect = module.connect || module.default?.connect || null;
-  if (!mqttConnect) throw new Error('MQTT client unavailable');
-  return mqttConnect;
+  // One blocked download host must not stop the game, so try each host in turn.
+  for (const url of MQTT_SOURCES) {
+    try {
+      const module = await import(/* @vite-ignore */ url);
+      const connect = module.connect || module.default?.connect || null;
+      if (connect) {
+        mqttConnect = connect;
+        return mqttConnect;
+      }
+    } catch { /* try the next host */ }
+  }
+  throw new Error('MQTT client unavailable');
 }
 
-function connectToBroker(token) {
-  const client = net.client;
-  if (!client) return;
+function onSeatReady(token) {
+  if (token !== net.connectToken) return;
+  if (net.seatTimer) return;
+  // Ask the room who is here before this pilot counts as seated.
+  net.seatTimer = setTimeout(() => {
+    net.seatTimer = 0;
+    if (token !== net.connectToken) return;
+    if (net.peers.size + 1 > net.capacity) {
+      netDisconnect();
+      setStatus('error', 'ROOM FULL');
+      return;
+    }
+    if (net.status !== 'online') {
+      setStatus('online');
+      if (net.handlers.hello) net.handlers.hello();
+    }
+  }, FULL_CHECK_MS);
+}
+
+function scheduleRetry(token) {
+  if (token !== net.connectToken) return;
+  if (net.retryTimer) return;
+  const wait = net.retries > 4 ? RETRY_SLOW_MS : RETRY_MS;
+  net.retryTimer = setTimeout(() => {
+    net.retryTimer = 0;
+    if (token !== net.connectToken) return;
+    net.retries++;
+    if (!net.online.size && net.retries > 4) setStatus('error', 'NO SERVER · CHECK PROXY');
+    openMissingBrokers(token);
+  }, wait);
+}
+
+function openMissingBrokers(token) {
+  if (!mqttConnect) return;
+  for (const spec of BROKERS) {
+    if (!net.clients.has(spec.url)) openBroker(spec, token);
+  }
+}
+
+function handleMessage(client, topic, payload) {
+  let data;
+  try { data = JSON.parse(payload.toString()); } catch { return; }
+  if (!data || typeof data !== 'object') return;
+  if (data.t === 'scan') {
+    // Another pilot is counting the room; answer at once.
+    try {
+      client.publish(topic, JSON.stringify({ t: 'hb', i: net.id, n: net.name }), { qos: 0 });
+    } catch { /* broker is closing */ }
+    return;
+  }
+  if (data.t === 'hb') {
+    if (scanState) scanState.note(topic, data);
+    return;
+  }
+  const id = String(data.i || '').slice(0, 16);
+  if (!id || id === net.id) return;
+  const isNew = !net.peers.has(id);
+  if (isNew && net.peers.size + 1 >= net.capacity) return;
+  const peer = net.peers.get(id) || { id };
+  peer.name = String(data.n || 'PILOT').toUpperCase().slice(0, 14);
+  peer.planeId = String(data.p || 'skyhawk').slice(0, 16);
+  // Everything that ends up as a transform is clamped: a remote client can
+  // send any number, and an infinite or absurd value must not move the world.
+  peer.x = Number.isFinite(data.x) ? Math.max(-9000, Math.min(9000, data.x)) : 0;
+  peer.y = Number.isFinite(data.y) ? Math.max(-400, Math.min(4000, data.y)) : 0;
+  peer.z = Number.isFinite(data.z) ? Math.max(-9000, Math.min(9000, data.z)) : 0;
+  peer.h = Number.isFinite(data.h) ? data.h : 0;
+  peer.pitch = Number.isFinite(data.pi) ? Math.max(-1.2, Math.min(1.2, data.pi)) : 0;
+  peer.roll = Number.isFinite(data.ro) ? Math.max(-1.6, Math.min(1.6, data.ro)) : 0;
+  peer.speed = Number.isFinite(data.sp) ? Math.max(0, Math.min(200, data.sp)) : 0;
+  peer.grounded = data.g === 1;
+  peer.seenAt = performance.now();
+  net.peers.set(id, peer);
+  if (isNew && net.handlers.peer) net.handlers.peer(peer);
+}
+
+function openBroker(spec, token) {
+  const url = spec.url;
+  if (!mqttConnect || net.clients.has(url)) return;
+  let client;
+  try {
+    client = mqttConnect(url, {
+      clientId: 'osky-' + net.id + '-' + randomId(),
+      keepalive: 20,
+      clean: true,
+      reconnectPeriod: 0,
+      connectTimeout: 8000,
+      protocolVersion: 4,
+      ...(spec.options || {})
+    });
+  } catch {
+    scheduleRetry(token);
+    return;
+  }
+  net.clients.set(url, client);
   client.on('connect', () => {
-    if (token !== net.connectToken) { dropClient(); return; }
-    net.broker = BROKERS[net.brokerIndex];
+    if (token !== net.connectToken) { closeBroker(url); return; }
+    net.online.add(url);
+    net.broker = url;
+    net.retries = 0;
     client.subscribe(net.topic, { qos: 0 }, (error) => {
       if (error) console.warn('Multiplayer subscribe failed:', error.message);
     });
-    // Ask the room who is here before this pilot counts as seated.
-    client.publish(net.topic, JSON.stringify({ t: 'scan', i: net.id }), { qos: 0 });
-    setStatus('connecting');
-    setTimeout(() => {
-      if (token !== net.connectToken) return;
-      if (net.peers.size + 1 > net.capacity) {
-        netDisconnect();
-        setStatus('error', 'ROOM FULL');
-        return;
-      }
-      setStatus('online');
-      if (net.handlers.hello) net.handlers.hello();
-    }, FULL_CHECK_MS);
+    try {
+      client.publish(net.topic, JSON.stringify({ t: 'scan', i: net.id }), { qos: 0 });
+    } catch { /* broker is closing */ }
+    // A later broker must not push a seated pilot back to "connecting".
+    if (net.status === 'offline') setStatus('connecting');
+    onSeatReady(token);
   });
-  client.on('message', (receivedTopic, payload) => {
-    let data;
-    try { data = JSON.parse(payload.toString()); } catch { return; }
-    if (!data || typeof data !== 'object') return;
-    if (data.t === 'scan') {
-      // Another pilot is counting the room; answer at once.
-      client.publish(receivedTopic, JSON.stringify({ t: 'hb', i: net.id, n: net.name }), { qos: 0 });
-      return;
-    }
-    if (data.t === 'hb') {
-      if (scanState) scanState.note(receivedTopic, data);
-      return;
-    }
-    const id = String(data.i || '').slice(0, 16);
-    if (!id || id === net.id) return;
-    const isNew = !net.peers.has(id);
-    if (isNew && net.peers.size + 1 >= net.capacity) return;
-    const peer = net.peers.get(id) || { id };
-    peer.name = String(data.n || 'PILOT').toUpperCase().slice(0, 14);
-    peer.planeId = String(data.p || 'skyhawk').slice(0, 16);
-    // Everything that ends up as a transform is clamped: a remote client can
-    // send any number, and an infinite or absurd value must not move the world.
-    peer.x = Number.isFinite(data.x) ? Math.max(-9000, Math.min(9000, data.x)) : 0;
-    peer.y = Number.isFinite(data.y) ? Math.max(-400, Math.min(4000, data.y)) : 0;
-    peer.z = Number.isFinite(data.z) ? Math.max(-9000, Math.min(9000, data.z)) : 0;
-    peer.h = Number.isFinite(data.h) ? data.h : 0;
-    peer.pitch = Number.isFinite(data.pi) ? Math.max(-1.2, Math.min(1.2, data.pi)) : 0;
-    peer.roll = Number.isFinite(data.ro) ? Math.max(-1.6, Math.min(1.6, data.ro)) : 0;
-    peer.speed = Number.isFinite(data.sp) ? Math.max(0, Math.min(200, data.sp)) : 0;
-    peer.grounded = data.g === 1;
-    peer.seenAt = performance.now();
-    net.peers.set(id, peer);
-    if (isNew && net.handlers.peer) net.handlers.peer(peer);
-  });
+  client.on('message', (receivedTopic, payload) => handleMessage(client, receivedTopic, payload));
   client.on('close', () => {
+    net.online.delete(url);
+    net.clients.delete(url);
     if (token !== net.connectToken) return;
-    if (net.status === 'online') setStatus('connecting');
+    if (!net.online.size && net.status === 'online') setStatus('connecting');
+    if (net.online.size) return;
+    scheduleRetry(token);
   });
   client.on('error', (error) => {
+    console.warn('Multiplayer broker error:', url, error?.message || error);
     if (token !== net.connectToken) return;
-    console.warn('Multiplayer broker error:', net.broker || BROKERS[net.brokerIndex], error?.message || error);
-    setStatus('error', error?.message || 'BROKER ERROR');
-    tryNextBroker(token);
+    net.online.delete(url);
+    net.clients.delete(url);
+    try { client.end(true); } catch { /* already closed */ }
+    if (!net.online.size && net.status === 'online') setStatus('connecting');
+    scheduleRetry(token);
   });
-}
-
-function tryNextBroker(token) {
-  if (token !== net.connectToken) return;
-  net.brokerIndex = (net.brokerIndex + 1) % BROKERS.length;
-  dropClient();
-  if (net.brokerIndex === 0 && net.status === 'error') {
-    setStatus('error', 'NO BROKER');
-    return;
-  }
-  openBroker(token);
-}
-
-function openBroker(token) {
-  if (!mqttConnect) return;
-  net.client = mqttConnect(BROKERS[net.brokerIndex], {
-    clientId: 'osky-' + net.id + '-' + randomId(),
-    keepalive: 20,
-    clean: true,
-    reconnectPeriod: 0,
-    connectTimeout: 8000,
-    protocolVersion: 4
-  });
-  connectToBroker(token);
 }
 
 export async function netConnect({ kind, code, hash, name, planeId, capacity = ROOM_CAPACITY, handlers }) {
@@ -231,12 +310,12 @@ export async function netConnect({ kind, code, hash, name, planeId, capacity = R
     return false;
   }
   if (token !== net.connectToken) return false;
-  openBroker(token);
+  openMissingBrokers(token);
   return true;
 }
 
-// Count the pilots in a set of public rooms. One temporary client subscribes to
-// every room, asks who is there, and reports the replies after a short window.
+// Count the pilots in a set of public rooms. Temporary clients subscribe to
+// every room, ask who is there, and report the replies after a short window.
 export async function netScanPublicServers(codes, timeoutMs = SCAN_MS) {
   const clean = [...new Set(codes.map(sanitizeCode))];
   const counts = new Map(clean.map((code) => [code, 0]));
@@ -248,20 +327,20 @@ export async function netScanPublicServers(codes, timeoutMs = SCAN_MS) {
   return new Promise((resolve) => {
     const seen = new Map(clean.map((code) => [code, new Set()]));
     const byTopic = new Map(clean.map((code) => [roomTopic('public', code), code]));
-    let client;
+    const clients = [];
     let settled = false;
     let countTimer = 0;
     // A slow first connect must not eat the listening window, so the countdown
     // starts when the scan is actually published. A hard stop covers a broker
     // that never answers the connect at all.
-    const hardStop = setTimeout(() => finish(), timeoutMs + 4000);
+    const hardStop = setTimeout(() => finish(), timeoutMs + 5000);
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(hardStop);
       clearTimeout(countTimer);
       scanState = null;
-      if (client) {
+      for (const client of clients) {
         client.removeAllListeners?.();
         try { client.end(true); } catch { /* already closed */ }
       }
@@ -275,39 +354,49 @@ export async function netScanPublicServers(codes, timeoutMs = SCAN_MS) {
         seen.get(code).add(String(data.i).slice(0, 16));
       }
     };
-    try {
-      client = mqttConnect(BROKERS[0], {
-        clientId: 'osky-scan-' + randomId(),
-        keepalive: 20,
-        clean: true,
-        reconnectPeriod: 0,
-        connectTimeout: 6000,
-        protocolVersion: 4
+    // Try every broker, not just the first: on a locked-down network only the
+    // 443 one may answer.
+    for (const spec of BROKERS) {
+      let client;
+      try {
+        client = mqttConnect(spec.url, {
+          clientId: 'osky-scan-' + randomId(),
+          keepalive: 20,
+          clean: true,
+          reconnectPeriod: 0,
+          connectTimeout: 6000,
+          protocolVersion: 4,
+          ...(spec.options || {})
+        });
+      } catch {
+        continue;
+      }
+      clients.push(client);
+      client.on('connect', () => {
+        client.subscribe([...byTopic.keys()], { qos: 0 }, () => {
+          if (settled) return;
+          for (const topic of byTopic.keys()) {
+            try {
+              client.publish(topic, JSON.stringify({ t: 'scan', i: 'scan-' + randomId() }), { qos: 0 });
+            } catch { /* broker is closing */ }
+          }
+          if (!countTimer) countTimer = setTimeout(finish, timeoutMs);
+        });
       });
-    } catch {
-      finish();
-      return;
+      client.on('message', (topic, payload) => {
+        let data;
+        try { data = JSON.parse(payload.toString()); } catch { return; }
+        if (!data || data.t !== 'hb') return;
+        scanState?.note(topic, data);
+      });
+      client.on('error', () => { /* one broker down still leaves the others */ });
     }
-    client.on('connect', () => {
-      client.subscribe([...byTopic.keys()], { qos: 0 }, () => {
-        for (const topic of byTopic.keys()) {
-          client.publish(topic, JSON.stringify({ t: 'scan', i: 'scan-' + randomId() }), { qos: 0 });
-        }
-        countTimer = setTimeout(finish, timeoutMs);
-      });
-    });
-    client.on('message', (topic, payload) => {
-      let data;
-      try { data = JSON.parse(payload.toString()); } catch { return; }
-      if (!data || data.t !== 'hb') return;
-      scanState?.note(topic, data);
-    });
-    client.on('error', finish);
+    if (!clients.length) finish();
   });
 }
 
 export function netPublish(state, now = performance.now()) {
-  if (net.status !== 'online' || !net.client || !net.topic) return false;
+  if (net.status !== 'online' || !net.topic) return false;
   if (now - net.lastSend < SEND_INTERVAL) return false;
   net.lastSend = now;
   const payload = JSON.stringify({
@@ -323,12 +412,16 @@ export function netPublish(state, now = performance.now()) {
     sp: Math.round(state.speed * 10) / 10,
     g: state.grounded ? 1 : 0
   });
-  try {
-    net.client.publish(net.topic, payload, { qos: 0, retain: false });
-    return true;
-  } catch {
-    return false;
+  let sent = false;
+  for (const url of net.online) {
+    const client = net.clients.get(url);
+    if (!client) continue;
+    try {
+      client.publish(net.topic, payload, { qos: 0, retain: false });
+      sent = true;
+    } catch { /* that broker is closing; the others still carry the state */ }
   }
+  return sent;
 }
 
 export function netTick(now = performance.now()) {
