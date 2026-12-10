@@ -1379,14 +1379,33 @@ const TRAFFIC_MODEL_URLS = [
   'https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/traffic_rider_npc_vehicles.glb',
   'https://github.com/IM2SKIBIDI4U/Traffic-Racer-2.o/raw/main/traffic_rider_npc_vehicles.glb'
 ];
+// A file that is not published gives 404 at once, and the log of a browser dock
+// or a proxy fills with errors. The local copy is kept in a list of files this
+// host does not have, and the next visit tries only the mirror hosts.
+const MISSING_LOCAL_KEY = 'open-sky-missing-local-files';
+function missingLocalFiles() {
+  try { return new Set(JSON.parse(localStorage.getItem(MISSING_LOCAL_KEY) || '[]')); } catch { return new Set(); }
+}
+function noteLocalFileMissing(url) {
+  if (!url || !url.startsWith('./')) return;
+  const list = missingLocalFiles();
+  list.add(url);
+  try { localStorage.setItem(MISSING_LOCAL_KEY, JSON.stringify([...list].slice(-20))); } catch { /* storage may be off */ }
+}
+function sourceUrlIfPresent(url) {
+  if (url && url.startsWith('./') && missingLocalFiles().has(url)) return null;
+  return url;
+}
 function loadGltfWithFallback(urls, onProgress) {
+  urls = urls.map(sourceUrlIfPresent).filter(Boolean);
   return new Promise((resolve, reject) => {
     let index = 0;
     const attempt = () => {
       if (index >= urls.length) { reject(new Error('No vehicle model source responded')); return; }
       const url = urls[index++];
       gltfLoader.load(url, (gltf) => resolve(gltf), onProgress, (error) => {
-        console.warn('Vehicle model source failed, trying the next one:', url, error);
+        noteLocalFileMissing(url);
+        console.warn('Vehicle model source failed, trying the next one:', url, error?.message || error);
         attempt();
       });
     };
@@ -5105,7 +5124,12 @@ function createOpenCityWorld() {
       failCityMapLoad(new Error('No city map source responded'));
       return;
     }
-    loadGlbCached(CITY_MAP_URLS[sourceIndex], gltfLoader, (gltf) => {
+    const citySource = CITY_MAP_URLS[sourceIndex];
+    if (!sourceUrlIfPresent(citySource)) {
+      loadCityMap(sourceIndex + 1);
+      return;
+    }
+    loadGlbCached(citySource, gltfLoader, (gltf) => {
     try {
       performance.mark('city-map-parsed');
       const map = gltf.scene;
@@ -5245,7 +5269,8 @@ function createOpenCityWorld() {
     }, (event) => {
       if (event.total) $('loading-message').textContent = 'Loading Drive for Speed city streets… ' + Math.round(event.loaded/event.total*100) + '%';
     }, (error) => {
-      console.warn('City map source failed, trying the next one:', CITY_MAP_URLS[sourceIndex], error);
+      noteLocalFileMissing(citySource);
+      console.warn('City map source failed, trying the next one:', citySource, error?.message || error);
       loadCityMap(sourceIndex + 1);
     });
   };

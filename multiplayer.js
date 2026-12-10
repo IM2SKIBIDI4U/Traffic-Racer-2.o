@@ -18,10 +18,8 @@
 // the game holds a socket to every broker at once. Each pilot sends and listens
 // on all of them, so a pilot whose proxy allows only 443 still meets a pilot on a
 // normal network: they both pass through a 443 broker.
-const MQTT_SOURCES = [
-  './vendor/mqtt/mqtt.bundle.js',
-  './vendor/mqtt/mqtt.esm.js'
-];
+// The path starts with ./ or the proxy builds a wrong URL from it.
+const MQTT_SOURCES = ['./vendor/mqtt/mqtt.bundle.js'];
 // A WSS URL must not carry a port, or a proxy that only allows 443 drops it.
 // The first two brokers listen on 443 through their WSS path. The other two are
 // plain-host backups for a network that blocks the first ones.
