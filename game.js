@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
+import { net, netConnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers } from './multiplayer.js?v=3';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.
@@ -356,6 +358,8 @@ let planeVelZ = 0;
 let flightStallBeep = 0;
 let flightFlapHint = 0;
 let flightOverspeedHint = 0;
+let flightRotateCalled = false;
+let flightBounces = 0;
 let flightManualTrimAt = -100;
 let flightHud = null;
 let flightHudFields = {};
@@ -549,7 +553,7 @@ function makeAsphalt() {
   }
   const texture = new THREE.CanvasTexture(c);
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(2, 3);
+  texture.repeat.set(4, 5);
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
 }
@@ -657,7 +661,7 @@ function makeConcreteCanvas() {
   return canvas;
 }
 const concreteCanvas = makeConcreteCanvas();
-const concreteTexture = canvasTexture(concreteCanvas, { repeat: [1, 1] });
+const concreteTexture = canvasTexture(concreteCanvas, { repeat: [6, 5] });
 const concreteNormalTexture = normalMapFromCanvas(concreteCanvas, 0.55, 256);
 function makeFacadeCanvas() {
   const size = 512;
@@ -719,6 +723,36 @@ function makeMetalRoofCanvas() {
 }
 const metalRoofTexture = canvasTexture(makeMetalRoofCanvas(), { repeat: [1, 1] });
 const asphaltNormalTexture = normalMapFromCanvas(asphalt.image, 1.0, 256);
+// --- photographic surfaces ---------------------------------------------------
+// Every paved surface in the game points at these four canvases: roads, the
+// runway, taxiways, aprons and the island strips. Drawing a real scan into the
+// same texture objects swaps all of them to photo-real asphalt and concrete in
+// one pass, with no second wiring step and no rebuild of the materials.
+const SURFACE_PHOTOS = [
+  { texture: asphalt, url: './assets/textures/asphalt_diff.jpg' },
+  { texture: asphaltNormalTexture, url: './assets/textures/asphalt_normal.jpg' },
+  { texture: concreteTexture, url: './assets/textures/concrete_diff.jpg' },
+  { texture: concreteNormalTexture, url: './assets/textures/concrete_normal.jpg' }
+];
+// Materials that need their own repeat count clone the source texture, so every
+// clone is registered here to receive the photo as well.
+const tiledTextureClones = [];
+const surfacePhotoLoader = new THREE.TextureLoader();
+for (const photo of SURFACE_PHOTOS) {
+  surfacePhotoLoader.load(photo.url, (loaded) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1024;
+    canvas.getContext('2d').drawImage(loaded.image, 0, 0, 1024, 1024);
+    photo.texture.image = canvas;
+    photo.texture.needsUpdate = true;
+    for (const clone of tiledTextureClones) {
+      if (clone.userData.surfaceSource !== photo.texture) continue;
+      clone.image = canvas;
+      clone.needsUpdate = true;
+    }
+    loaded.dispose();
+  }, undefined, (error) => console.warn('Surface photo unavailable:', photo.url, error));
+}
 function makeWaterNormalCanvas() {
   const size = 256;
   const canvas = document.createElement('canvas');
@@ -785,6 +819,33 @@ function installSkyEnvironment() {
   }
 }
 installSkyEnvironment();
+// --- photographic sky -------------------------------------------------------
+// A real HDR panorama (Poly Haven, CC0) takes over from the painted gradient
+// as soon as it lands: it lights metal, glass and water with the actual sky and
+// puts real cloud detail behind the horizon. The dome stays as the fallback for
+// a failed download and is hidden once the panorama is ready.
+const SKY_HDRI_URL = './assets/hdri/kloofendal_puresky_2k.hdr';
+let skyHdri = null;
+function installSkyHdri() {
+  new RGBELoader().load(SKY_HDRI_URL, (texture) => {
+    texture.mapping = THREE.EquirectangularReflectionMapping;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromEquirectangular(texture).texture;
+    scene.environmentIntensity = 0.85;
+    scene.background = texture;
+    scene.backgroundIntensity = 1.0;
+    scene.backgroundBlurriness = 0.02;
+    skyHdri = texture;
+    skyDome.visible = false;
+    // The panorama already carries the sky bounce, so the fill lights pull back
+    // instead of stacking with it and washing the scene out.
+    hemi.intensity = 0.6;
+    sun.intensity = 1.9;
+    pmrem.dispose();
+    console.info('Sky supplied by the HDR panorama:', SKY_HDRI_URL);
+  }, undefined, (error) => console.warn('HDR sky unavailable; keeping the painted dome.', error));
+}
+installSkyHdri();
 const roadMat = new THREE.MeshStandardMaterial({ map: asphalt, roughness: 0.94 });
 const whiteLine = material(0xe4e1d3, 0.82);
 const yellowLine = material(0xf0c94a, 0.8);
@@ -2602,6 +2663,7 @@ if (id) {
 function showMenu() {
   closePhone();
   leaveFlightSim();
+  ensureMultiplayerHud().classList.add('hidden');
   // Surface island progress where the run starts; it is the flight-mode goal.
   updateIslandBadge();
   refreshDailyDate();
@@ -2637,6 +2699,7 @@ $('graphics-quality').value=graphicsQuality;
 $('road-mode-note').textContent = roadMode === 'one-way'
 ? 'All four lanes travel in your direction.'
 : 'Two lanes each way with a double-yellow divider.';
+syncMultiplayerSettings();
 }
 function applyGraphicsQuality(value=graphicsQuality) {
   if(!Object.prototype.hasOwnProperty.call(GRAPHICS_QUALITY_PRESETS,value))return;
@@ -2906,10 +2969,12 @@ const theme=locationThemes[locationIndex] || locationThemes[0];
 // The dome owns the visible sky; the background and fog take the horizon
 // colour so distant geometry melts into the same haze band.
 const horizon = applySkyTheme(theme.sky);
-scene.background.copy(horizon);
+// Once the HDR panorama is in, the background is a texture and must not be
+// overwritten with a colour; the fog still takes the horizon tone.
+if (!skyHdri) scene.background = scene.background?.isColor ? scene.background.copy(horizon) : horizon.clone();
 scene.fog.color.copy(horizon);
-hemi.intensity = 1.45;
-sun.intensity = 2.2;
+hemi.intensity = skyHdri ? 0.6 : 1.45;
+sun.intensity = skyHdri ? 1.9 : 2.2;
 sun.color.set(0xffe6c6);
 if (player?.userData.headlamp) player.userData.headlamp.intensity = 0;
 const fogScale=GRAPHICS_QUALITY_PRESETS[graphicsQuality].fogScale;
@@ -8477,8 +8542,8 @@ function intlPalette() {
     cityIntlPalette = {
       sand: material(0x8f805f, 0.97, 0.01),
       ground: new THREE.MeshStandardMaterial({ color: 0x71805f, map: tiledTexture(groundDetailTexture, 14, 14), normalMap: groundNormalTexture, roughness: 0.96 }),
-      apron: new THREE.MeshStandardMaterial({ color: 0xc3c5c3, map: tiledTexture(concreteTexture, 6, 10), normalMap: tiledTexture(concreteNormalTexture, 6, 10), roughness: 0.9, metalness: 0.03 }),
-      asphalt: new THREE.MeshStandardMaterial({ color: 0x5a6065, map: tiledTexture(asphalt, 2, 14), normalMap: tiledTexture(asphaltNormalTexture, 2, 14), roughness: 0.94, metalness: 0.02 }),
+      apron: new THREE.MeshStandardMaterial({ color: 0xc3c5c3, map: tiledTexture(concreteTexture, 16, 24), normalMap: tiledTexture(concreteNormalTexture, 16, 24), roughness: 0.9, metalness: 0.03 }),
+      asphalt: new THREE.MeshStandardMaterial({ color: 0x5a6065, map: tiledTexture(asphalt, 10, 130), normalMap: tiledTexture(asphaltNormalTexture, 10, 130), roughness: 0.94, metalness: 0.02 }),
       wall: new THREE.MeshStandardMaterial({ color: 0xe9e7e0, map: tiledTexture(concreteTexture, 10, 2), normalMap: tiledTexture(concreteNormalTexture, 10, 2), roughness: 0.78, metalness: 0.05 }),
       glass: new THREE.MeshStandardMaterial({ color: 0x9fc7d6, roughness: 0.12, metalness: 0.5, transparent: true, opacity: 0.72 }),
       roof: new THREE.MeshStandardMaterial({ color: 0xaeb4b8, map: tiledTexture(metalRoofTexture, 3, 6), roughness: 0.62, metalness: 0.38 }),
@@ -8499,6 +8564,8 @@ function intlBarrelRoof(length, radius, roofMaterial) {
 // --- airfield architecture --------------------------------------------------
 function tiledTexture(source, repeatX, repeatY) {
   const texture = source.clone();
+  texture.userData.surfaceSource = source;
+  tiledTextureClones.push(texture);
   texture.needsUpdate = true;
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
   texture.repeat.set(repeatX, repeatY);
@@ -9135,9 +9202,9 @@ function airportBox(width, height, depth, boxMaterial) {
   return new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), boxMaterial);
 }
 function airportDeckMeshes(group) {
-  const asphaltDeck = new THREE.MeshStandardMaterial({ map: tiledTexture(asphalt, 1, 4), normalMap: tiledTexture(asphaltNormalTexture, 1, 4), roughness: 0.96, metalness: 0.02 });
-  const taxiDeck = new THREE.MeshStandardMaterial({ color: 0x3d4248, map: tiledTexture(asphalt, 1, 1), normalMap: asphaltNormalTexture, roughness: 0.95 });
-  const apronDeck = new THREE.MeshStandardMaterial({ color: 0xaeb2b3, map: tiledTexture(concreteTexture, 4, 4), normalMap: tiledTexture(concreteNormalTexture, 4, 4), roughness: 0.9, metalness: 0.02 });
+  const asphaltDeck = new THREE.MeshStandardMaterial({ map: tiledTexture(asphalt, 8, 64), normalMap: tiledTexture(asphaltNormalTexture, 8, 64), roughness: 0.96, metalness: 0.02 });
+  const taxiDeck = new THREE.MeshStandardMaterial({ color: 0x3d4248, map: tiledTexture(asphalt, 3, 8), normalMap: tiledTexture(asphaltNormalTexture, 3, 8), roughness: 0.95 });
+  const apronDeck = new THREE.MeshStandardMaterial({ color: 0xaeb2b3, map: tiledTexture(concreteTexture, 16, 18), normalMap: tiledTexture(concreteNormalTexture, 16, 18), roughness: 0.9, metalness: 0.02 });
   const pieces = [
     ['airport_runway', CITY_AIRPORT_WIDTH, CITY_AIRPORT_LENGTH, 0, CITY_AIRPORT_LENGTH / 2, asphaltDeck],
     ['airport_taxiway', 14, 34, -24, 15, taxiDeck],
@@ -10108,6 +10175,8 @@ function resetAircraftToRunway(spawnOverride = null) {
   planeVelZ = 0;
   flightThrottle = 0;
   flightAirborneGrace = 0;
+  flightRotateCalled = false;
+  flightBounces = 0;
   player.position.copy(cityPlaneRig.position);
   player.rotation.set(0, spawn.heading, 0);
   player.visible = false;
@@ -10123,6 +10192,338 @@ function crashCityAircraft(reason) {
   // and the flight restarts from the city runway.
   showCityHint('CRASH · ' + reason + ' · BACK TO THE RUNWAY', 3800);
 }
+// --- multiplayer -------------------------------------------------------------
+// Multiplayer is the only mode, so the game always joins a room. Public rooms are
+// ALPHA to HOTEL and hold ten pilots each. A private room is made from a name and
+// a password; only pilots who type both can find it.
+const MULTIPLAYER_CAPACITY = 10;
+const PUBLIC_SERVERS = ['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA', 'ECHO', 'FOXTROT', 'GOLF', 'HOTEL'];
+const PUBLIC_SERVER_CODES = PUBLIC_SERVERS.map((name) => name.toLowerCase());
+const multiplayerRigs = new Map();
+let multiplayerHud = null;
+let multiplayerHudTimer = 0;
+let multiplayerName = '';
+try { multiplayerName = String(load('tr-multiplayer-name', '') || '').toUpperCase().slice(0, 14); } catch { /* optional */ }
+if (!multiplayerName) multiplayerName = 'PILOT-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+let multiplayerRoom = { kind: 'public', code: 'alpha', hash: '' };
+try {
+  const storedKind = load('tr-mp-kind', 'public');
+  const storedCode = sanitizeCode(load('tr-mp-code', 'alpha'));
+  const storedHash = String(load('tr-mp-hash', '') || '').slice(0, 16);
+  if (storedKind === 'private' && storedHash) multiplayerRoom = { kind: 'private', code: storedCode, hash: storedHash };
+  else if (PUBLIC_SERVER_CODES.includes(storedCode)) multiplayerRoom = { kind: 'public', code: storedCode, hash: '' };
+} catch { /* optional */ }
+let multiplayerServerCounts = new Map();
+let multiplayerScanning = false;
+let multiplayerFallbackSteps = 0;
+let multiplayerStatusTimer = 0;
+
+function multiplayerRoomLabel(spec = multiplayerRoom) {
+  return (spec.kind === 'private' ? 'PRIVATE · ' : '') + String(spec.code || '').toUpperCase();
+}
+
+function saveMultiplayerRoom() {
+  save('tr-mp-kind', multiplayerRoom.kind);
+  save('tr-mp-code', multiplayerRoom.code);
+  save('tr-mp-hash', multiplayerRoom.kind === 'private' ? multiplayerRoom.hash : '');
+}
+
+function multiplayerLabel(name) {
+  const labelCanvas = document.createElement('canvas');
+  labelCanvas.width = 512;
+  labelCanvas.height = 128;
+  const context = labelCanvas.getContext('2d');
+  context.fillStyle = 'rgba(5,18,27,0.74)';
+  context.fillRect(6, 16, 500, 92);
+  context.strokeStyle = 'rgba(126,240,255,0.7)';
+  context.lineWidth = 4;
+  context.strokeRect(6, 16, 500, 92);
+  context.font = '700 42px Arial, sans-serif';
+  context.fillStyle = '#bdf7ff';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  context.fillText(String(name).slice(0, 14), 256, 63);
+  const texture = new THREE.CanvasTexture(labelCanvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, toneMapped: false }));
+  sprite.scale.set(10, 2.5, 1);
+  sprite.position.set(0, 4.4, 0);
+  return sprite;
+}
+
+function createMultiplayerRig(peer) {
+  if (multiplayerRigs.has(peer.id)) return multiplayerRigs.get(peer.id);
+  const spec = PLANES.find((plane) => plane.id === peer.planeId) || PLANES[0];
+  const rig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet });
+  rig.name = 'multiplayer_aircraft';
+  rig.rotation.order = 'YXZ';
+  rig.position.set(peer.x, peer.y, peer.z);
+  rig.rotation.set(-peer.pitch, peer.h, -peer.roll);
+  rig.add(multiplayerLabel(peer.name));
+  mountSuppliedAircraftModel(rig, spec.id);
+  rig.visible = flightModeActive;
+  scene.add(rig);
+  multiplayerRigs.set(peer.id, rig);
+  return rig;
+}
+
+function removeMultiplayerRig(id) {
+  const rig = multiplayerRigs.get(id);
+  if (!rig) return;
+  scene.remove(rig);
+  // The supplied GLB is a clone that shares its geometry and materials with the
+  // model pack, so only the name texture is this rig's own to free.
+  rig.traverse((object) => {
+    if (!object.isSprite) return;
+    object.material?.map?.dispose?.();
+    object.material?.dispose?.();
+  });
+  multiplayerRigs.delete(id);
+}
+
+function clearMultiplayerRigs() {
+  for (const id of [...multiplayerRigs.keys()]) removeMultiplayerRig(id);
+}
+
+function ensureMultiplayerHud() {
+  if (multiplayerHud) return multiplayerHud;
+  multiplayerHud = document.createElement('div');
+  multiplayerHud.id = 'mp-hud';
+  multiplayerHud.className = 'mp-hud hidden';
+  document.body.appendChild(multiplayerHud);
+  return multiplayerHud;
+}
+
+function updateMultiplayerHud() {
+  const hud = ensureMultiplayerHud();
+  const show = flightModeActive;
+  hud.classList.toggle('hidden', !show);
+  if (!show) return;
+  const title = document.createElement('b');
+  const seated = Math.min(MULTIPLAYER_CAPACITY, net.peers.size + 1);
+  title.textContent = net.status === 'online'
+    ? '◎ ' + multiplayerRoomLabel() + ' · ' + seated + '/' + MULTIPLAYER_CAPACITY + ' PILOTS'
+    : net.status === 'connecting' ? '◎ ' + multiplayerRoomLabel() + ' · CONNECTING'
+    : '◎ ' + multiplayerRoomLabel() + ' · ' + (net.error || 'OFFLINE');
+  const detail = document.createElement('span');
+  const names = [...net.peers.values()].map((peer) => peer.name).slice(0, 4).join(' · ');
+  detail.textContent = (net.status === 'online' ? multiplayerName : 'CALLSIGN ' + multiplayerName) + (names ? ' · ' + names : '');
+  hud.replaceChildren(title, detail);
+}
+
+function syncMultiplayerSettings() {
+  const note = $('multiplayer-note');
+  if (note) {
+    note.textContent = net.status === 'online'
+      ? 'In ' + multiplayerRoomLabel() + ' · ' + (net.peers.size + 1) + ' of ' + MULTIPLAYER_CAPACITY + ' pilots.'
+      : net.status === 'connecting' ? 'Joining ' + multiplayerRoomLabel() + '…'
+      : 'Not connected · ' + (net.error || 'START A ROOM') + '.';
+  }
+  const nameInput = $('multiplayer-name');
+  if (nameInput && document.activeElement !== nameInput) nameInput.value = multiplayerName;
+  const roomNote = $('multiplayer-room-note');
+  if (roomNote) roomNote.textContent = 'Room ' + multiplayerRoomLabel() + ' · ' + net.status.toUpperCase();
+  updateServersStatus();
+  updateMultiplayerHud();
+}
+
+function updateServersStatus() {
+  const status = $('servers-status');
+  if (!status) return;
+  if (multiplayerStatusTimer > 0) return;
+  const seated = Math.min(MULTIPLAYER_CAPACITY, net.peers.size + 1);
+  status.textContent = net.status === 'online'
+    ? 'Connected · ' + multiplayerRoomLabel() + ' · ' + seated + '/' + MULTIPLAYER_CAPACITY + ' pilots.'
+    : net.status === 'connecting' ? 'Joining ' + multiplayerRoomLabel() + '…'
+    : net.status === 'error' ? 'Connection problem · ' + (net.error || 'OFFLINE') + '.'
+    : 'Not connected.';
+}
+
+function serversNotice(text, duration = 3500) {
+  const status = $('servers-status');
+  if (!status) return;
+  status.textContent = text;
+  multiplayerStatusTimer = duration / 1000;
+  setTimeout(() => {
+    multiplayerStatusTimer = 0;
+    updateServersStatus();
+  }, duration);
+}
+
+function ensureMultiplayerConnection() {
+  clearMultiplayerRigs();
+  netConnect({
+    kind: multiplayerRoom.kind,
+    code: multiplayerRoom.code,
+    hash: multiplayerRoom.hash,
+    name: multiplayerName,
+    planeId: selectedPlaneSpec().id,
+    capacity: MULTIPLAYER_CAPACITY,
+    handlers: {
+      peer(peer) {
+        createMultiplayerRig(peer);
+        if (flightModeActive) showCityHint(peer.name + ' JOINED · ' + multiplayerRoomLabel(), 2400);
+        syncMultiplayerSettings();
+      },
+      gone(peer) {
+        removeMultiplayerRig(peer.id);
+        if (flightModeActive) showCityHint(peer.name + ' LEFT THE ROOM', 2000);
+        syncMultiplayerSettings();
+      },
+      status() {
+        if (net.status === 'online') multiplayerFallbackSteps = 0;
+        // A full public room moves the pilot to the next room with a seat
+        // instead of leaving the game without other pilots.
+        if (net.status === 'error' && net.error === 'ROOM FULL' &&
+            multiplayerRoom.kind === 'public' && multiplayerFallbackSteps < 3) {
+          multiplayerFallbackSteps++;
+          const index = Math.max(0, PUBLIC_SERVER_CODES.indexOf(multiplayerRoom.code));
+          const next = PUBLIC_SERVER_CODES[(index + multiplayerFallbackSteps) % PUBLIC_SERVER_CODES.length];
+          const from = multiplayerRoomLabel();
+          multiplayerRoom = { kind: 'public', code: next, hash: '' };
+          saveMultiplayerRoom();
+          serversNotice(from + ' IS FULL · MOVED TO ' + multiplayerRoomLabel(), 4000);
+          if (flightModeActive) showCityHint(from + ' IS FULL · MOVED TO ' + multiplayerRoomLabel(), 2600);
+          setTimeout(() => { if (net.status !== 'online') ensureMultiplayerConnection(); }, 250);
+          return;
+        }
+        syncMultiplayerSettings();
+      },
+      hello() { updateMultiplayerHud(); }
+    }
+  }).then(() => syncMultiplayerSettings());
+}
+
+function renderServerList() {
+  const list = $('server-list');
+  if (!list) return;
+  list.replaceChildren();
+  for (const name of PUBLIC_SERVERS) {
+    const code = name.toLowerCase();
+    const count = multiplayerServerCounts.get(code);
+    const known = Number.isFinite(count);
+    const full = known && count >= MULTIPLAYER_CAPACITY;
+    const current = multiplayerRoom.kind === 'public' && multiplayerRoom.code === code;
+    const row = document.createElement('div');
+    row.className = 'server-row' + (current ? ' current' : '');
+    const info = document.createElement('div');
+    info.className = 'server-info';
+    const title = document.createElement('b');
+    title.textContent = name;
+    const sub = document.createElement('small');
+    sub.textContent = 'Public room · ' + (known ? count + '/' + MULTIPLAYER_CAPACITY + ' pilots' : (multiplayerScanning ? 'scanning…' : 'unknown'));
+    info.append(title, sub);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'secondary-button server-join';
+    button.disabled = full;
+    button.textContent = full ? 'FULL' : current ? 'REJOIN' : 'JOIN';
+    button.addEventListener('click', () => joinPublicServer(code, true));
+    row.append(info, button);
+    list.append(row);
+  }
+}
+
+async function scanMultiplayerServers() {
+  if (multiplayerScanning) return;
+  multiplayerScanning = true;
+  renderServerList();
+  try {
+    multiplayerServerCounts = await netScanPublicServers(PUBLIC_SERVER_CODES);
+  } catch { /* keep the previous counts */ }
+  multiplayerScanning = false;
+  renderServerList();
+  updateServersStatus();
+}
+
+function joinPublicServer(code, startFlight) {
+  multiplayerRoom = { kind: 'public', code: sanitizeCode(code), hash: '' };
+  saveMultiplayerRoom();
+  multiplayerFallbackSteps = 0;
+  if (startFlight) startGame();
+  else { ensureMultiplayerConnection(); syncMultiplayerSettings(); }
+}
+
+async function createPrivateRoom() {
+  const codeInput = $('room-create-name');
+  const passInput = $('room-create-password');
+  const code = sanitizeCode(codeInput?.value || '');
+  const password = String(passInput?.value || '');
+  if (!code || code.length < 3) { serversNotice('ROOM NAME NEEDS 3 LETTERS OR MORE'); return; }
+  if (password.length < 3) { serversNotice('PASSWORD NEEDS 3 CHARACTERS OR MORE'); return; }
+  multiplayerRoom = { kind: 'private', code, hash: await roomKey(code, password) };
+  saveMultiplayerRoom();
+  multiplayerFallbackSteps = 0;
+  if (codeInput) codeInput.value = code.toUpperCase();
+  if (passInput) passInput.value = '';
+  startGame();
+}
+
+async function joinPrivateRoom() {
+  const codeInput = $('room-join-name');
+  const passInput = $('room-join-password');
+  const code = sanitizeCode(codeInput?.value || '');
+  const password = String(passInput?.value || '');
+  if (!code || code.length < 3) { serversNotice('TYPE THE ROOM NAME TO JOIN'); return; }
+  if (password.length < 3) { serversNotice('TYPE THE ROOM PASSWORD'); return; }
+  multiplayerRoom = { kind: 'private', code, hash: await roomKey(code, password) };
+  saveMultiplayerRoom();
+  multiplayerFallbackSteps = 0;
+  if (passInput) passInput.value = '';
+  startGame();
+}
+
+function showServersPage() {
+  if (running) { running = false; paused = false; }
+  updateHealthHudVisibility();
+  renderServerList();
+  updateServersStatus();
+  showPage('servers-page');
+  scanMultiplayerServers();
+}
+
+function updateMultiplayer(dt) {
+  const now = performance.now();
+  if (flightModeActive && cityPlaneRig) {
+    netPublish({
+      x: cityPlaneRig.position.x,
+      y: cityPlaneRig.position.y,
+      z: cityPlaneRig.position.z,
+      h: planeHeading,
+      pitch: planePitch,
+      roll: planeRoll,
+      speed: planeSpeedMps,
+      grounded: planeGrounded
+    }, now);
+  }
+  netTick(now);
+  // Remote aircraft are drawn a frame behind: the newest state is blended in
+  // rather than snapped, so a 12 Hz feed still reads as smooth flight.
+  const blend = 1 - Math.exp(-7 * dt);
+  const attitudeBlend = 1 - Math.exp(-9 * dt);
+  for (const [id, rig] of multiplayerRigs) {
+    rig.visible = flightModeActive;
+    const peer = net.peers.get(id);
+    if (!peer) continue;
+    const dx = peer.x - rig.position.x;
+    const dz = peer.z - rig.position.z;
+    if (dx * dx + dz * dz > 160000) {
+      rig.position.set(peer.x, peer.y, peer.z);
+    } else {
+      rig.position.x += dx * blend;
+      rig.position.y += (peer.y - rig.position.y) * blend;
+      rig.position.z += dz * blend;
+    }
+    rig.rotation.y = wrapAngle(rig.rotation.y + wrapAngle(peer.h - rig.rotation.y) * attitudeBlend);
+    rig.rotation.x += (-peer.pitch - rig.rotation.x) * attitudeBlend;
+    rig.rotation.z += (-peer.roll - rig.rotation.z) * attitudeBlend;
+  }
+  if (now - multiplayerHudTimer > 500) {
+    multiplayerHudTimer = now;
+    updateMultiplayerHud();
+  }
+}
+
 function enterFlightSim() {
   if (!cityWorldReady || !cityPlaneRig || !cityAirport) return false;
   ensureFlightHud();
@@ -10141,6 +10542,7 @@ function enterFlightSim() {
   if (cityCrimeHud) cityCrimeHud.style.display = 'none';
   if (cityChaseReasonHud) cityChaseReasonHud.style.display = 'none';
   resetAircraftToRunway();
+  ensureMultiplayerConnection();
   // The driving camera is clipped at 220 m; from the air the city has to stay
   // visible, so flight mode opens the far plane and the fog with it.
   camera.far = 1600;
@@ -10944,12 +11346,23 @@ function updateCityAircraft(dt, stats) {
     // gate, but it cannot taxi backwards at speed. A little over half of
     // static thrust covers both and leaves the wheel brakes authoritative.
     const reverseThrust = keys.reverse ? FLIGHT.staticThrust * 0.55 * (rho / FLIGHT_RHO0) : 0;
-    const rolling = keys.drift ? 0.55 : 0.018;
+    // Space is the wheel brake. Tarmac rolls freely; grass, sand and rock hold
+    // the wheels back, so a takeoff off the strip takes a longer run.
+    const wheelBrake = keys.drift ? 1 : 0;
+    const onPavement = Boolean(cityLandingSiteAt(rig.position.x, rig.position.z));
+    const rolling = onPavement ? 0.018 : 0.075;
     const aeroDrag = 0.5 * rho * planeTas * planeTas * FLIGHT.wingArea *
       (FLIGHT.cd0 + (planeGearDown ? FLIGHT.gearCd : 0) + FLIGHT.flapCd * planeFlaps);
-    const decel = rolling * 9.81 + aeroDrag / FLIGHT.mass;
-    const resistance = Math.abs(planeTas) > 0.2 ? decel * Math.sign(planeTas) : 0;
-    planeTas += ((thrust - reverseThrust) / FLIGHT.mass - resistance) * dt;
+    // Brakes add a fixed deceleration on top of rolling and aerodynamic drag.
+    const decel = rolling * 9.81 + aeroDrag / FLIGHT.mass + wheelBrake * 5.2;
+    // Held brakes on a stopped aircraft hold it still; they do not taxi.
+    const holding = wheelBrake && Math.abs(planeTas) < 0.4 && thrust + reverseThrust < FLIGHT.mass * 1.2;
+    const resistance = Math.abs(planeTas) > 0.2 && !holding ? decel * Math.sign(planeTas) : 0;
+    const speedBeforeBrake = planeTas;
+    planeTas = holding ? 0 : planeTas + ((thrust - reverseThrust) / FLIGHT.mass - resistance) * dt;
+    // A brake stops the aircraft; it never rolls it backwards down the runway.
+    if (wheelBrake && speedBeforeBrake > 0 && planeTas < 0) planeTas = 0;
+    if (wheelBrake && speedBeforeBrake < 0 && planeTas > 0) planeTas = 0;
     // Reversers only ever taxi at walking pace: this cap is what stops the key
     // from turning into a backwards runway run.
     if (planeTas < -3.5) planeTas = -3.5;
@@ -10970,6 +11383,15 @@ function updateCityAircraft(dt, stats) {
     flightElevator = THREE.MathUtils.damp(flightElevator, pitchInput, pitchInput ? 2.8 : 5.0, dt);
     planePitch = THREE.MathUtils.clamp(planePitch + flightElevator * 0.45 * rotateAuthority * dt, 0, 0.20);
     if (!pitchInput) planePitch = THREE.MathUtils.damp(planePitch, 0, 6, dt);
+    // Call the rotation speed the way a tower would. The wing still has to
+    // carry the weight: the call is a prompt, not a scripted lift-off.
+    if (!flightRotateCalled && planeTas >= FLIGHT.rotateSpeed * 0.94) {
+      flightRotateCalled = true;
+      playTone(1040, 0.09, 'sine', 0.03);
+      showCityHint('ROTATE \u00B7 ' + Math.round(planeTas * 1.944) + ' KT \u00B7 EASE BACK ON \u2193', 2200);
+    } else if (flightRotateCalled && planeTas < FLIGHT.rotateSpeed * 0.7) {
+      flightRotateCalled = false;
+    }
     planeGamma = 0;
     planeAlpha = 0;
     planeBeta = 0;
@@ -10979,8 +11401,21 @@ function updateCityAircraft(dt, stats) {
     planeOverspeed = false;
     const groundY = cityGroundHeightAt(rig.position.x, rig.position.z) ?? citySafeGroundY(rig.position.x, rig.position.z);
     planeAltitude = groundY + 0.2;
-    const nextX = rig.position.x + Math.sin(planeHeading) * planeTas * dt;
-    const nextZ = rig.position.z + Math.cos(planeHeading) * planeTas * dt;
+    // A crosswind pushes the rolling aircraft toward the downwind edge. The
+    // pilot corrects with rudder, so only part of the wind shows as track error
+    // and the nose weathervanes a little into it.
+    const groundWind = flightWindAt();
+    const groundCrosswind = groundWind.x * Math.cos(planeHeading) - groundWind.z * Math.sin(planeHeading);
+    if (planeTas > 1) {
+      planeHeading = wrapAngle(planeHeading + groundCrosswind * 0.0012 * Math.min(1, planeTas / 20) * dt);
+    }
+    // The pilot holds the centreline with rudder, so only a small part of the
+    // crosswind reaches the track. A fully uncorrected roll would leave the
+    // 34 m strip long before rotation speed.
+    const driftX = Math.cos(planeHeading) * groundCrosswind * 0.12 * dt;
+    const driftZ = -Math.sin(planeHeading) * groundCrosswind * 0.12 * dt;
+    const nextX = rig.position.x + Math.sin(planeHeading) * planeTas * dt + driftX;
+    const nextZ = rig.position.z + Math.cos(planeHeading) * planeTas * dt + driftZ;
     const path = cityGroundPathStatus(rig.position.x, rig.position.z, nextX, nextZ, groundY, 1.1);
     const blocked = !path.supported || cityBuildingBlocksPath({ x: rig.position.x, z: rig.position.z }, { x: nextX, z: nextZ }, groundY, rig);
     if (blocked) {
@@ -11012,8 +11447,10 @@ function updateCityAircraft(dt, stats) {
       planeAlpha = Math.max(0.04, planePitch - planeGamma);
       planeAltitude += 0.5;
       planeVerticalSpeed = planeTas * Math.sin(planeGamma);
+      flightRotateCalled = false;
       playTone(560, 0.16, 'sine', 0.04);
-      showCityHint('AIRBORNE · EASE BACK TO HOLD 70 KT · Z/X FLAPS · G GEAR', 4600);
+      showCityHint('LIFT-OFF ' + Math.round(planeTas * 1.944) + ' KT · POSITIVE RATE · HOLD ' +
+        Math.round(70 + planeFlaps * 8) + ' KT · G GEAR UP · Z/X FLAPS', 4600);
     }
   } else {
     // --- attitude: the stick commands angle of attack and bank rate ----------
@@ -11224,19 +11661,50 @@ function updateCityAircraft(dt, stats) {
       // it just found; snapping up was a free landing on rock.
       if (planeAltitude < landingY - 0.8) { crashCityAircraft('TERRAIN IMPACT'); return; }
       if (!planeGearDown) { crashCityAircraft('GEAR-UP LANDING'); return; }
-      const maxTouchdownSink = pilotAssist ? 8.5 : 6;
+      // A real touchdown is judged in feet per minute: a light single greases
+      // under about 180 fpm, a firm arrival is 600 fpm and past 1000 fpm the
+      // gear gives up. Sideload is judged too, because rolling sideways onto
+      // the tyres is what scrapes a wingtip.
+      const sinkFpm = Math.round(sink * 196.85);
+      const lateralSpeed = planeVelX * Math.cos(planeHeading) - planeVelZ * Math.sin(planeHeading);
+      const maxTouchdownSink = pilotAssist ? 5.2 : 4.2;
       const maxTouchdownBank = pilotAssist ? 0.50 : 0.30;
       const maxTouchdownPitch = pilotAssist ? 0.42 : 0.30;
+      const maxLateral = pilotAssist ? 5.0 : 3.6;
+      if (Math.abs(lateralSpeed) > maxLateral) {
+        crashCityAircraft('WING STRIKE \u00B7 SIDELOAD');
+        return;
+      }
       if (sink > maxTouchdownSink || Math.abs(planeRoll) > maxTouchdownBank ||
           planePitch > maxTouchdownPitch || planePitch < -0.12) {
         crashCityAircraft('HARD LANDING');
         return;
       }
+      // One bounce is forgiveness, not physics: the wing has flying speed
+      // again, the wheels leave the surface and the next touchdown is judged.
+      if (sink > 3.2 && flightBounces === 0) {
+        flightBounces++;
+        planeAltitude = landingY + 1.1;
+        planeVerticalSpeed = 1.4;
+        planeGrounded = false;
+        flightAirborneGrace = 0.7;
+        cameraShake = Math.max(cameraShake, 0.22);
+        playTone(120, 0.18, 'square', 0.05);
+        showCityHint('BOUNCE \u00B7 ' + sinkFpm + ' FPM \u00B7 HOLD THE NOSE OFF AND LET IT SETTLE', 3200);
+        return;
+      }
       planeAltitude = landingY + 0.2;
       planeGrounded = true;
-      planePitch = 0;
+      // The nosewheel arrives after the mains, so the pitch eases down instead
+      // of snapping level, and a sideload veers the aircraft down the strip.
+      planePitch = Math.min(planePitch, 0.06);
       planeRoll = 0;
       planeBeta = 0;
+      flightBounces = 0;
+      if (Math.abs(lateralSpeed) > 1.2) {
+        planeHeading = wrapAngle(planeHeading + Math.sign(lateralSpeed) * Math.min(0.12, Math.abs(lateralSpeed) * 0.03));
+        cameraShake = Math.max(cameraShake, 0.12);
+      }
       planeGamma = 0;
       planeAlpha = 0;
       planeVerticalSpeed = 0;
@@ -11245,9 +11713,10 @@ function updateCityAircraft(dt, stats) {
       playTone(320, 0.2, 'sine', 0.05);
       const site = cityLandingSiteAt(rig.position.x, rig.position.z, landingY);
       advancePilotMission('landing', 1, site?.name || null);
-      const quality = sink < 1.2 ? 'GREASED' : sink < 3 ? 'SMOOTH' : 'FIRM';
-      if (quality !== 'FIRM') advancePilotMission('smooth', 1);
-      let message = 'TOUCHDOWN' + (site ? ' · ' + site.name : '') + ' · ' + quality + ' · ' + Math.round(planeSpeedMps * 1.944) + ' KT';
+      const quality = sink < 0.9 ? 'GREASED' : sink < 2.1 ? 'SMOOTH' : sink < 3.2 ? 'FIRM' : 'HARD';
+      if (quality !== 'FIRM' && quality !== 'HARD') advancePilotMission('smooth', 1);
+      const lateralNote = Math.abs(lateralSpeed) > 2.2 ? ' · ' + Math.round(Math.abs(lateralSpeed) * 1.944) + ' KT CROSSWIND DRIFT' : '';
+      let message = 'TOUCHDOWN' + (site ? ' · ' + site.name : '') + ' · ' + quality + ' · ' + sinkFpm + ' FPM · ' + Math.round(planeSpeedMps * 1.944) + ' KT' + lateralNote;
       if (site?.island && !cityVisitedIslands.has(site.name)) {
         cityVisitedIslands.add(site.name);
         saveCityIslandVisits();
@@ -11313,6 +11782,7 @@ function updateCityAircraft(dt, stats) {
   $('speed-lines').style.opacity = String(airspeedFactor * 0.22 + (pilotBoostActive ? 0.26 : 0));
   updateFlightHud();
   updateAudio();
+  updateMultiplayer(dt);
 }
 
 // Hide the old mode picker: the game now has only the police-escape mode.
@@ -11349,6 +11819,20 @@ if (flightModeActive) {
   showCityHint(pilotAssist ? 'PILOT ASSIST ON · AUTO-LEVEL AND SOFTER LANDINGS' : 'PILOT ASSIST OFF · FULL MANUAL CONTROL', 2600);
 }
 });
+$('multiplayer-name')?.addEventListener('change', (event) => {
+  const value = String(event.target.value || '').toUpperCase().replace(/[^A-Z0-9 _-]/g, '').slice(0, 14);
+  if (value) multiplayerName = value;
+  save('tr-multiplayer-name', multiplayerName);
+  event.target.value = multiplayerName;
+  ensureMultiplayerConnection();
+  syncMultiplayerSettings();
+});
+$('menu-servers')?.addEventListener('click', showServersPage);
+$('settings-servers')?.addEventListener('click', showServersPage);
+$('servers-fly')?.addEventListener('click', () => startGame());
+$('room-create')?.addEventListener('click', createPrivateRoom);
+$('room-join')?.addEventListener('click', joinPrivateRoom);
+syncMultiplayerSettings();
 $('graphics-quality').addEventListener('change',(event)=>applyGraphicsQuality(event.target.value));
 $('road-mode-toggle').disabled = true;
 $('road-mode-toggle').setAttribute('aria-label', 'One-way traffic only');
@@ -11984,6 +12468,8 @@ window.__cityPlacePlane = (x, z, altitude, heading = planeHeading, speed = plane
   planeVelX = Math.sin(heading) * speed;
   planeVelZ = Math.cos(heading) * speed;
   flightAirborneGrace = 0;
+  flightRotateCalled = false;
+  flightBounces = 0;
   return { ...window.__cityDebug(), groundY, waterY };
 };
 // Live aerodynamic telemetry: the numbers the flight model is built from.
@@ -12042,6 +12528,28 @@ window.__cityCameraInfo = () => ({
 // Career telemetry for the automated flight checks: rank, contract and boost
 // live in the same place as the aerodynamics so both can be exercised without
 // hunting through the DOM.
+// Multiplayer telemetry: transport state plus the peers that are being drawn.
+window.__mpScan = (codes, ms) => netScanPublicServers(codes || PUBLIC_SERVER_CODES, ms || 1600)
+  .then((counts) => Object.fromEntries(counts));
+window.__openSkyNet = () => ({
+  id: net.id,
+  kind: net.kind,
+  code: net.code,
+  capacity: MULTIPLAYER_CAPACITY,
+  topic: net.topic,
+  flightMode: flightModeActive,
+  lastSendAge: net.lastSend ? Math.round(performance.now() - net.lastSend) : null,
+  status: net.status,
+  error: net.error,
+  room: multiplayerRoomLabel(),
+  broker: net.broker,
+  name: multiplayerName,
+  peers: [...net.peers.values()].map((peer) => ({
+    id: peer.id, name: peer.name, plane: peer.planeId,
+    x: Math.round(peer.x), y: Math.round(peer.y), z: Math.round(peer.z)
+  })),
+  rigs: multiplayerRigs.size
+});
 window.__cityPilot = () => ({
   rank: pilotRank(),
   rankTitle: pilotRankTitle(),

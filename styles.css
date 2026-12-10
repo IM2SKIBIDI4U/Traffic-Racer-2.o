@@ -302,3 +302,25 @@ body.paused #mission-toast{display:none!important}
 @media(max-width:680px){
   .overlay{padding:max(12px,env(safe-area-inset-top)) 10px max(12px,env(safe-area-inset-bottom))}
 }
+
+/* --- multiplayer ------------------------------------------------------------ */
+.mp-hud{position:fixed;left:14px;bottom:118px;z-index:41;display:flex;flex-direction:column;gap:2px;padding:8px 11px;border:1px solid #7ef0ff47;border-radius:9px;background:#05121bd9;color:#d9fbff;font:600 11px 'DM Sans',sans-serif;letter-spacing:.05em;pointer-events:none}
+.mp-hud b{color:#8ef2ff;font:800 12px 'Barlow Condensed',sans-serif;letter-spacing:.12em}
+.mp-hud span{opacity:.78}
+.mp-hud.hidden{display:none}
+.setting-row input.quality-select{width:136px;text-align:center;text-transform:uppercase}
+@media(max-width:680px){.mp-hud{left:8px;bottom:158px;font-size:9px;padding:6px 8px}.mp-hud b{font-size:10px}}
+
+/* --- server rooms ---------------------------------------------------------- */
+.server-list{display:grid;gap:6px;margin:10px 0 4px}
+.server-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border:1px solid #7ef0ff2e;border-radius:9px;background:#0a1c26b3}
+.server-row.current{border-color:#7ef0ff99;background:#0d2b38cc}
+.server-info{display:flex;flex-direction:column;gap:1px;flex:1 1 auto;min-width:0;text-align:left}
+.server-info b{font:800 15px 'Barlow Condensed',sans-serif;letter-spacing:.08em;color:#eafcff}
+.server-info small{font:500 10px 'DM Sans',sans-serif;letter-spacing:.05em;color:#9fc4d0;text-align:left;white-space:nowrap}
+.server-join{flex:0 0 auto;width:auto;min-width:88px;padding:7px 14px;font-size:10px;white-space:nowrap}
+.room-form{display:flex;gap:6px;margin:8px 0 2px;flex-wrap:wrap}
+.room-form input.quality-select{flex:1 1 120px;width:auto;min-width:0;text-transform:uppercase}
+.room-form .primary-button,.room-form .secondary-button{flex:0 0 auto;padding:9px 12px;font-size:11px}
+.room-status{margin:10px 0 2px;color:#b9f4b7;font:700 11px 'DM Sans',sans-serif;letter-spacing:.06em}
+@media(max-width:680px){.room-form{gap:4px}.server-join{min-width:64px;font-size:9px}}
