@@ -6,18 +6,16 @@
   <meta name="theme-color" content="#07111b" />
   <title>Open Sky — Pilot Career</title>
   <link rel="icon" href="data:," />
-  <link rel="stylesheet" href="./styles.css?v=196" />
-  <link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin />
+  <link rel="stylesheet" href="./styles.css?v=199" />
   <link rel="preconnect" href="https://media.githubusercontent.com" crossorigin />
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
-        "three/addons/loaders/GLTFLoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/GLTFLoader.js",
-        "three/addons/loaders/DRACOLoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/DRACOLoader.js",
-        "three/addons/loaders/RGBELoader.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/loaders/RGBELoader.js",
-        "three/addons/utils/BufferGeometryUtils.js": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/utils/BufferGeometryUtils.js"
+        "three": "./vendor/three/build/three.module.js",
+        "three/addons/loaders/GLTFLoader.js": "./vendor/three/examples/jsm/loaders/GLTFLoader.js",
+        "three/addons/loaders/DRACOLoader.js": "./vendor/three/examples/jsm/loaders/DRACOLoader.js",
+        "three/addons/loaders/RGBELoader.js": "./vendor/three/examples/jsm/loaders/RGBELoader.js",
+        "three/addons/utils/BufferGeometryUtils.js": "./vendor/three/examples/jsm/utils/BufferGeometryUtils.js"
       }
     }
   </script>
@@ -104,6 +102,6 @@
     <div id="flight-touch" aria-label="Touch flight controls"><div class="flight-touch-pad"><button class="touch-button ft-button ft-up" data-control="pitchDown" aria-label="Pitch down">▲</button><button class="touch-button ft-button ft-left" data-control="left" aria-label="Bank left">‹</button><button class="touch-button ft-button ft-down" data-control="pitchUp" aria-label="Pitch up">▼</button><button class="touch-button ft-button ft-right" data-control="right" aria-label="Bank right">›</button></div><div class="flight-touch-config"><button class="touch-button ft-button ft-small" id="ft-flaps" type="button">FLAPS 0</button><button class="touch-button ft-button ft-small" id="ft-gear" type="button">GEAR DN</button><button class="touch-button ft-button ft-small" data-control="reverse" type="button">REV</button><div class="flight-touch-pair"><button class="touch-button ft-button ft-tiny" id="ft-trim-down" type="button">T−</button><button class="touch-button ft-button ft-tiny" id="ft-trim-up" type="button">T+</button></div><div class="flight-touch-pair"><button class="touch-button ft-button ft-tiny" data-control="rudderLeft" type="button">R◄</button><button class="touch-button ft-button ft-tiny" data-control="rudderRight" type="button">R►</button></div></div><div class="flight-touch-throttle"><button class="touch-button ft-button ft-small" data-control="nitro">BOOST</button><button class="touch-button ft-button ft-small" data-control="accelerate">THR +</button><button class="touch-button ft-button ft-small" data-control="brake">THR −</button><button class="touch-button ft-button ft-small" data-control="drift">BRAKE</button></div></div>
   </main>
 <script src="./assets/city-hitboxes.js"></script>
-<script type="module" src="./game.js?v=246"></script>
+<script type="module" src="./game.js?v=248"></script>
 </body>
 </html>

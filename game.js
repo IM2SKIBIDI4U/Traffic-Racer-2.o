@@ -4,12 +4,14 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
-import { net, netConnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers } from './multiplayer.js?v=5';
+import { net, netConnect, netDisconnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers, netProxyCheck } from './multiplayer.js?v=6';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.
+// Every module the game needs is served from this folder (vendor/), so the game
+// also runs on a proxy that blocks the download hosts (see the top of index.html).
 let meshoptSimplifier = null;
-import('https://cdn.jsdelivr.net/npm/meshoptimizer@0.25.0/meshopt_simplifier.module.js')
+import('./vendor/meshoptimizer/meshopt-simplifier.js')
   .then(async (module) => {
     const simplifier = module.MeshoptSimplifier;
     if (!simplifier?.supported) return;
@@ -1222,7 +1224,9 @@ class SpecularGlossinessExtension {
 }
 const gltfLoader = new GLTFLoader();
 const dracoLoader = new DRACOLoader();
-dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+// The decoder ships in vendor/draco/, so a proxy that blocks the Google host
+// does not stop the aircraft models from opening.
+dracoLoader.setDecoderPath('./vendor/draco/');
 gltfLoader.setDRACOLoader(dracoLoader);
 gltfLoader.register((parser) => new SpecularGlossinessExtension(parser));
 
@@ -1362,12 +1366,16 @@ function mountSuppliedModels() {
 loadModelManifest().then(mountSuppliedModels);
 
 // GitHub Pages serves Git LFS pointers for these GLBs, so the real objects must
-// come from an LFS-aware host. Try each known mirror in turn.
+// come from an LFS-aware host. Try each known mirror in turn. A file copied into
+// vendor/models/ wins: it needs no other host, so the game also loads behind a
+// proxy that blocks the mirror hosts.
 const PLAYER_MODEL_URLS = [
+  './vendor/models/2023_lexus_ls_500h.glb',
   'https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/2023_lexus_ls_500h.glb',
   'https://github.com/IM2SKIBIDI4U/Traffic-Racer-2.o/raw/main/2023_lexus_ls_500h.glb'
 ];
 const TRAFFIC_MODEL_URLS = [
+  './vendor/models/traffic_rider_npc_vehicles.glb',
   'https://media.githubusercontent.com/media/IM2SKIBIDI4U/Traffic-Racer-2.o/main/traffic_rider_npc_vehicles.glb',
   'https://github.com/IM2SKIBIDI4U/Traffic-Racer-2.o/raw/main/traffic_rider_npc_vehicles.glb'
 ];
@@ -1443,6 +1451,7 @@ function finishLoadingScreen() {
   $('loading-screen').classList.add('hidden');
   $('main-menu').classList.remove('hidden');
   scheduleVehicleModelLoads();
+  probeProxyNetwork();
 }
 // glTF models are cached once (18 MB city + vehicles), so a repeat visit parses
 // them from disk instead of re-downloading them over the network.
@@ -5087,8 +5096,9 @@ function createOpenCityWorld() {
   // is pinned to the commit that still carries the file, so it keeps working
   // after the model is dropped from the deployable tree.
   const CITY_MAP_URLS = [
-    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/d84ce77f04c174cb5d55ebcf909e3f7e1e751dd3/assets/drive-for-speed-city.glb',
-    './assets/drive-for-speed-city.glb'
+    './vendor/models/drive-for-speed-city.glb',
+    './assets/drive-for-speed-city.glb',
+    'https://raw.githubusercontent.com/IM2SKIBIDI4U/Traffic-Racer-2.o/d84ce77f04c174cb5d55ebcf909e3f7e1e751dd3/assets/drive-for-speed-city.glb'
   ];
   const loadCityMap = (sourceIndex) => {
     if (sourceIndex >= CITY_MAP_URLS.length) {
@@ -11259,6 +11269,27 @@ let multiplayerServerCounts = new Map();
 let multiplayerScanning = false;
 let multiplayerFallbackSteps = 0;
 let multiplayerStatusTimer = 0;
+let proxyReport = null;
+// A proxy can stop a socket, and this game needs none to fly: every script and
+// model is served from this folder. This check tells the player which part a
+// locked-down network blocks, in one plain sentence.
+async function probeProxyNetwork() {
+  try {
+    const result = await netProxyCheck();
+    proxyReport = result;
+    if (!result.modulesOk) {
+      // The room client could not load. The game still flies.
+      if (net.status !== 'online') {
+        multiplayerServerCounts = new Map(PUBLIC_SERVER_CODES.map((code) => [code, 0]));
+        renderServerList();
+      }
+      return;
+    }
+    if (!result.onlineOk && !net.online.size) {
+      setTimeout(() => { if (net.status !== 'online') ensureMultiplayerConnection(); }, 6000);
+    }
+  } catch { /* the check is optional */ }
+}
 
 function multiplayerRoomLabel(spec = multiplayerRoom) {
   return (spec.kind === 'private' ? 'PRIVATE · ' : '') + String(spec.code || '').toUpperCase();
@@ -13933,6 +13964,7 @@ window.__cityCameraInfo = () => ({
 // Multiplayer telemetry: transport state plus the peers that are being drawn.
 window.__mpScan = (codes, ms) => netScanPublicServers(codes || PUBLIC_SERVER_CODES, ms || 1600)
   .then((counts) => Object.fromEntries(counts));
+window.__proxyReport = () => proxyReport || { pending: true };
 window.__openSkyNet = () => ({
   id: net.id,
   kind: net.kind,

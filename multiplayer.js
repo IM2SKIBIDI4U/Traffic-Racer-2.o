@@ -13,24 +13,27 @@
 // A message is data, never an instruction: the receiver reads numbers and a
 // short name, clamps them, and draws an aircraft with them.
 //
-// A school, office or hotel proxy often blocks every port except 80 and 443, so
-// a socket on 8084 or 8884 never opens. The game therefore holds a socket to
-// every broker at once, starting with one that listens on 443. Each pilot sends
-// and listens on all of them, so a pilot whose proxy allows only 443 still meets
-// a pilot on a normal network: they both pass through the 443 broker.
+// A school, office or hotel proxy often allows only port 443 for sockets and
+// blocks every other host. The client module therefore ships in this folder, and
+// the game holds a socket to every broker at once. Each pilot sends and listens
+// on all of them, so a pilot whose proxy allows only 443 still meets a pilot on a
+// normal network: they both pass through a 443 broker.
 const MQTT_SOURCES = [
-  'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.esm.js',
-  'https://unpkg.com/mqtt@5.10.1/dist/mqtt.esm.js',
-  'https://esm.sh/mqtt@5.10.1'
+  './vendor/mqtt/mqtt.bundle.js',
+  './vendor/mqtt/mqtt.esm.js'
 ];
-// The first two listen on port 443, the port a proxy almost always allows.
-// The other two are backups for a network that blocks 443 for WebSocket.
+// A WSS URL must not carry a port, or a proxy that only allows 443 drops it.
+// The first two brokers listen on 443 through their WSS path. The other two are
+// plain-host backups for a network that blocks the first ones.
 const BROKERS = [
-  { url: 'wss://demo.tbmq.io:443/mqtt', options: { username: 'demo' } },
-  { url: 'wss://public.cloud.shiftr.io:443/mqtt', options: { username: 'public', password: 'public' } },
+  { url: 'wss://demo.tbmq.io/mqtt', options: { username: 'demo' } },
+  { url: 'wss://public.cloud.shiftr.io/mqtt', options: { username: 'public', password: 'public' } },
   { url: 'wss://broker.emqx.io:8084/mqtt', options: {} },
   { url: 'wss://broker.hivemq.com:8884/mqtt', options: {} }
 ];
+// When every broker stays silent this long, a locked-down proxy is the most
+// likely cause, so the room says so in plain words instead of "offline" for good.
+const BLOCKED_HINT_MS = 20000;
 const ROOT = 'opensky/v2/';
 export const ROOM_CAPACITY = 10;
 const SEND_INTERVAL = 1000 / 12;
@@ -121,6 +124,8 @@ function dropAllBrokers() {
 }
 
 function clearTimers() {
+  clearTimeout(net.slowTimer);
+  net.slowTimer = 0;
   clearTimeout(net.retryTimer);
   net.retryTimer = 0;
   clearTimeout(net.seatTimer);
@@ -314,8 +319,54 @@ export async function netConnect({ kind, code, hash, name, planeId, capacity = R
     return false;
   }
   if (token !== net.connectToken) return false;
+  clearTimeout(net.slowTimer);
+  net.slowTimer = setTimeout(() => {
+    net.slowTimer = 0;
+    if (token !== net.connectToken || net.online.size) return;
+    setStatus('error', 'NO SERVER · PROXY BLOCKS WEBSOCKET · PLAY SOLO');
+  }, BLOCKED_HINT_MS);
   openMissingBrokers(token);
   return true;
+}
+
+// Call once at start-up from a network that may block the broker sockets. The
+// message list needs no socket: every script is served from this folder.
+const REQUIRED_MODULES = ['three', 'three/addons/loaders/GLTFLoader.js', 'three/addons/loaders/DRACOLoader.js'];
+
+export async function netProxyCheck() {
+  const failed = [];
+  for (const name of REQUIRED_MODULES) {
+    try { await import(/* @vite-ignore */ name); } catch { failed.push(name); }
+  }
+  let brokerOpen = false;
+  try { await loadMqtt(); } catch { failed.push('mqtt client'); }
+  if (!failed.length) {
+    // A socket to a 443 broker is the only part a proxy can still stop. It is not
+    // required to fly, so a failure here is a note, not a blocked game.
+    brokerOpen = await new Promise((resolve) => {
+      let client;
+      const done = (ok) => {
+        clearTimeout(stop);
+        try { client?.end(true); } catch { /* already closed */ }
+        resolve(ok);
+      };
+      const stop = setTimeout(() => done(false), 6000);
+      try {
+        client = mqttConnect(BROKERS[0].url, {
+          clientId: 'osky-check-' + randomId(),
+          keepalive: 20,
+          clean: true,
+          reconnectPeriod: 0,
+          connectTimeout: 5000,
+          protocolVersion: 4,
+          ...(BROKERS[0].options || {})
+        });
+      } catch { done(false); return; }
+      client.on('connect', () => done(true));
+      client.on('error', () => done(false));
+    });
+  }
+  return { modulesOk: !failed.length, failed, onlineOk: brokerOpen };
 }
 
 // Count the pilots in a set of public rooms. Temporary clients subscribe to
