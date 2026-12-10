@@ -178,6 +178,8 @@ body.flight-chart-open #flight-hud,body.flight-chart-open #touch-controls,body.f
 .hangar-card{width:min(720px,100%)}
 .hangar-stats{margin-top:0}
 .hangar-subtitle{margin:18px 0 8px;color:var(--cyan);font:800 13px 'Barlow Condensed',sans-serif;letter-spacing:.2em}
+.setting-toggle.danger{color:#ff9a86;border-color:#ff9a8655}
+.setting-toggle.danger[data-armed="1"]{background:#ff9a8622;border-color:#ff9a86}
 .plane-list{display:grid;gap:8px}
 .plane-card{display:grid;grid-template-columns:52px 1fr auto;gap:12px;align-items:center;padding:10px 12px;border:1px solid #d5f3ff22;border-radius:10px;background:#ffffff06;text-align:left;cursor:pointer;color:inherit}
 .plane-card.selected{border-color:var(--cyan);background:#75e4ef12}

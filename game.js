@@ -24,9 +24,9 @@ const VEHICLE_SPEED_SCALE = 0.4;
 const CITY_MAX_DRIVABLE_STEP = 0.65;
 const GRAPHICS_QUALITY_PRESETS = Object.freeze({
   low:    {initialPixelRatio:0.62,minPixelRatio:0.5,maxPixelRatio:0.82,shadowMapSize:0,vegetationDistance:110,    fogScale:0.86,exposure:1.02},
-  medium: {initialPixelRatio:0.84,minPixelRatio:0.55,maxPixelRatio:1.0,shadowMapSize:0,vegetationDistance:155,fogScale:1,exposure:1.06},
-  high:   {initialPixelRatio:1.15,minPixelRatio:0.62,maxPixelRatio:1.35,shadowMapSize:1024,vegetationDistance:215,fogScale:1.12,exposure:1.08},
-  max:    {initialPixelRatio:1.6,minPixelRatio:0.7,maxPixelRatio:1.75,shadowMapSize:2048,vegetationDistance:270,fogScale:1.24,exposure:1.1}
+  medium: {initialPixelRatio:0.9,minPixelRatio:0.58,maxPixelRatio:1.05,shadowMapSize:1024,vegetationDistance:170,fogScale:1.02,exposure:1.06},
+  high:   {initialPixelRatio:1.2,minPixelRatio:0.66,maxPixelRatio:1.4,shadowMapSize:2048,vegetationDistance:235,fogScale:1.14,exposure:1.08},
+  max:    {initialPixelRatio:1.6,minPixelRatio:0.72,maxPixelRatio:1.8,shadowMapSize:2048,vegetationDistance:285,fogScale:1.26,exposure:1.1}
 });
 let graphicsQuality = 'medium';
 try {
@@ -48,7 +48,9 @@ camera.lookAt(0, 1, -22);
 
 let renderer;
 try {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false, depth: true });
+  // Smooth edges are the single biggest step up in picture quality, so every
+  // level except LOW keeps multisampling on.
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: graphicsQuality !== 'low', powerPreference: 'high-performance', stencil: false, depth: true });
 } catch {
   document.body.innerHTML = '<p style="padding:2rem;color:white;font:16px sans-serif">This game needs a current browser with WebGL enabled.</p>';
   throw new Error('WebGL is unavailable');
@@ -186,11 +188,75 @@ const cars = [
   { id: 'silver', name: 'SILVERLINE VAN', color: 0xb8c3c6, cost: 2600, maxSpeed: 260, acceleration: 36, handling: 9.0, modelStyle: 3 },
 ];
 
+// --- save guard -------------------------------------------------------------
+// A save carries a signature of its key and value. A number typed straight into
+// the browser's storage tools has no valid signature, so the game throws it
+// away and falls back to the default instead of granting the cheat.
+const SAVE_SIGNATURE_SALT = 'open-sky-save-guard-2026';
+const SAVE_GUARD_VERSION = '2';
+const saveTamperedKeys = [];
+function saveSignature(key, value) {
+  const text = SAVE_SIGNATURE_SALT + '|' + key + '|' + value;
+  let a = 0x811c9dc5, b = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    a = Math.imul(a ^ code, 0x01000193) >>> 0;
+    b = Math.imul(b + code, 0x85ebca6b) >>> 0;
+    b = (b ^ (b >>> 13)) >>> 0;
+  }
+  return a.toString(36) + '-' + b.toString(36);
+}
+function rejectSave(key) {
+  try { localStorage.removeItem(key); localStorage.removeItem(key + '#sig'); } catch { /* ignore */ }
+  if (!saveTamperedKeys.includes(key)) saveTamperedKeys.push(key);
+}
 function load(key, fallback) {
-  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return fallback;
+    const signature = localStorage.getItem(key + '#sig');
+    if (signature !== null) {
+      if (signature !== saveSignature(key, raw)) { rejectSave(key); return fallback; }
+      return raw;
+    }
+    // The guard is on but this value was written around the game's save path.
+    if (key !== 'tr-save-guard' && localStorage.getItem('tr-save-guard') === SAVE_GUARD_VERSION) {
+      rejectSave(key);
+      return fallback;
+    }
+    return raw;
+  } catch { return fallback; }
 }
 function save(key, value) {
-  try { localStorage.setItem(key, String(value)); } catch { /* Storage may be disabled. */ }
+  try {
+    const text = String(value);
+    localStorage.setItem(key, text);
+    localStorage.setItem(key + '#sig', saveSignature(key, text));
+    if (key !== 'tr-save-guard') localStorage.setItem('tr-save-guard', SAVE_GUARD_VERSION);
+  } catch { /* Storage may be disabled. */ }
+}
+// Older builds saved without a signature. Sign each existing value once, so any
+// later hand edit is the only thing that can fail the check.
+(function signExistingSaves() {
+  try {
+    if (localStorage.getItem('tr-save-guard') === SAVE_GUARD_VERSION) return;
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith('tr-') || key.endsWith('#sig')) continue;
+      const raw = localStorage.getItem(key);
+      if (raw === null) continue;
+      localStorage.setItem(key + '#sig', saveSignature(key, raw));
+    }
+    localStorage.setItem('tr-save-guard', SAVE_GUARD_VERSION);
+  } catch { /* Storage may be disabled. */ }
+})()
+function showSaveGuardNotice() {
+  if (!saveTamperedKeys.length) return;
+  console.warn('Save guard dropped edited values:', saveTamperedKeys);
+  const toast = $('achievement-toast');
+  if (!toast) return;
+  toast.textContent = 'EDITED SAVE DATA WAS RESET TO DEFAULTS';
+  toast.classList.add('show');
+  window.setTimeout(() => toast.classList.remove('show'), 5200);
 }
 
 const storedCredits = Number(load('tr-credits', '0'));
@@ -393,10 +459,23 @@ const PILOT_CONTRACT_TYPES = [
 ];
 const PILOT_MISSION_MAX = 3;
 const PILOT_MISSION_SAVE_INTERVAL = 4;
+// Each plane names a 3D style from AIRCRAFT_SHAPES, so the fleet has thirteen
+// different airframes: high wing, taildragger, biplane, floatplane, glider,
+// airliner, four-engine freighter, delta, trijet and supersonic delta.
 const PLANES = [
-  { id: 'skyhawk', name: 'SKYHAWK 152', cost: 0, color: 0xf2f4f6, accent: 0xd8412f, thrust: 1, handling: 1, drag: 1, seats: 3, tagline: '3-seat trainer · 160 KT' },
-  { id: 'corsair', name: 'CORSAIR 400', cost: 4500, color: 0x2f6fb0, accent: 0xf2c14e, thrust: 1.18, handling: 1.12, drag: 0.96, seats: 6, tagline: '6-seat sport tourer · 175 KT' },
-  { id: 'meridian', name: 'MERIDIAN JET', cost: 12000, color: 0xe8edf2, accent: 0x35c7d6, thrust: 1.4, handling: 1.25, drag: 0.9, seats: 10, jet: true, tagline: '10-seat twin-engine jet · 200+ KT' }
+  { id: 'skyhawk', style: 'prop', name: 'SKYHAWK 152', cost: 0, color: 0xf2f4f6, accent: 0xd8412f, thrust: 1, handling: 1, drag: 1, seats: 3, tagline: '3-seat trainer · 160 KT' },
+  { id: 'corsair', style: 'highwing', name: 'CORSAIR 400', cost: 4500, color: 0x2f6fb0, accent: 0xf2c14e, thrust: 1.18, handling: 1.12, drag: 0.96, seats: 6, tagline: '6-seat high-wing tourer · 175 KT' },
+  { id: 'meridian', style: 'jet', name: 'MERIDIAN JET', cost: 12000, color: 0xe8edf2, accent: 0x35c7d6, thrust: 1.4, handling: 1.25, drag: 0.9, seats: 10, jet: true, tagline: '10-seat twin-engine jet · 200+ KT' },
+  { id: 'cub', style: 'taildragger', name: 'CUB 65', cost: 2500, color: 0xf5d24a, accent: 0x2d5d3a, thrust: 0.92, handling: 1.06, drag: 1.06, seats: 2, tagline: '2-seat taildragger · short strips' },
+  { id: 'barnstormer', style: 'biplane', name: 'BARNSTORMER', cost: 6000, color: 0x2f6d5a, accent: 0xf2c14e, thrust: 0.96, handling: 1.2, drag: 1.04, seats: 2, tagline: '2-seat biplane · low and slow' },
+  { id: 'aerobat', style: 'stunt', name: 'AEROBAT 200', cost: 7600, color: 0xe04a2f, accent: 0xf6f1e7, thrust: 1.12, handling: 1.38, drag: 0.94, seats: 1, tagline: '1-seat aerobatic · rolls and loops' },
+  { id: 'seafarer', style: 'seaplane', name: 'SEAFARER 180', cost: 9500, color: 0xe8ecef, accent: 0x1f7ba8, thrust: 1.02, handling: 0.98, drag: 1.1, seats: 4, tagline: '4-seat floatplane · water landings' },
+  { id: 'sailplane', style: 'glider', name: 'SAILPLANE S1', cost: 14000, color: 0xf2f4f6, accent: 0x2f8f6b, thrust: 0.5, handling: 1.22, drag: 0.8, seats: 1, tagline: '1-seat glider · long wings, no engine' },
+  { id: 'airliner', style: 'airliner', name: 'SKYLINER 340', cost: 26000, color: 0xf4f6f8, accent: 0xc0392b, thrust: 1.45, handling: 0.92, drag: 0.88, seats: 34, jet: true, tagline: '34-seat airliner · 330 KT' },
+  { id: 'freighter', style: 'cargo', name: 'FREIGHTER C5', cost: 42000, color: 0xb9c2c6, accent: 0xe0a02b, thrust: 1.5, handling: 0.88, drag: 0.92, seats: 8, jet: true, tagline: '8-seat cargo hauler · high wing' },
+  { id: 'starfighter', style: 'delta', name: 'STARFIGHTER X', cost: 58000, color: 0x3d4650, accent: 0xd8412f, thrust: 1.78, handling: 1.42, drag: 0.84, seats: 1, jet: true, tagline: '1-seat delta · very fast' },
+  { id: 'trijet', style: 'trijet', name: 'TRIJET 900', cost: 70000, color: 0xeef2f4, accent: 0x2a6fb0, thrust: 1.62, handling: 1, drag: 0.87, seats: 20, jet: true, tagline: '20-seat trijet · long range' },
+  { id: 'concorde', style: 'sst', name: 'CONCORDE SST', cost: 125000, color: 0xf7f8fa, accent: 0x1f4f8a, thrust: 1.95, handling: 1.1, drag: 0.82, seats: 24, jet: true, tagline: '24-seat supersonic delta · 1,350 KT' }
 ];
 let planeUpgradeLevels;
 try {
@@ -1236,7 +1315,10 @@ function modelLocalBox(object) {
 
 function mountSuppliedAircraftModel(rig, planeId) {
   if (!rig || rig.userData.suppliedModel) return;
-  const source = modelPack.aircraft[planeId] || modelPack.aircraft.any;
+  // Only a plane that names its own file gets a supplied GLB. The fallback file
+  // used to replace every airframe with the same model, which erased the shapes
+  // of the newer fleet.
+  const source = modelPack.aircraft[planeId];
   if (!source) return;
   const model = fitSuppliedModel(source, groupChildBounds(rig), 'x');
   if (!model) return;
@@ -7232,128 +7314,387 @@ function createSpeedBoat(options={}) {
 // the model exactly and are shared with the runway spawn search.
 const CITY_PLANE_HALF_WIDTH = 7.9 * VEHICLE_SIZE_SCALE;
 const CITY_PLANE_HALF_LENGTH = 5.2 * VEHICLE_SIZE_SCALE;
-function createAircraftModel(options={}) {
-  const group=new THREE.Group();
-  group.name='prop_aircraft';
-  group.rotation.order='YXZ';
-  const paint=material(options.color??0xf2f4f6,0.3,0.45);
-  const accent=material(options.accent??0xd8412f,0.35,0.35);
-  const glass=material(0x9fc4d6,0.1,0.35,{transparent:true,opacity:0.55,roughness:0.06});
-  const metal=material(0xa8b4bb,0.26,0.8);
-  const dark=material(0x1d2429,0.72,0.3);
-  const isJet=!!options.jet;
-  const profile=[[0.06,-6.4],[0.44,-5.6],[0.58,-4.2],[0.78,-2.4],[0.94,-0.6],[0.96,1.1],[0.86,2.4],[0.62,3.3],[0.3,3.9]]
-    .map(([r,y])=>new THREE.Vector2(r,y));
-  const fuselageGeometry=new THREE.LatheGeometry(profile,22);
-  fuselageGeometry.rotateX(Math.PI/2);
-  const fuselage=new THREE.Mesh(fuselageGeometry,paint);
-  fuselage.castShadow=true;group.add(fuselage);
-  const wingGeometry=(span,rootChord,tipChord,thickness,sweep)=>{
-    const shape=new THREE.Shape();
-    shape.moveTo(0,-rootChord/2);
-    shape.lineTo(span,-tipChord/2-sweep);
-    shape.lineTo(span,tipChord/2-sweep);
-    shape.lineTo(0,rootChord/2);
-    shape.closePath();
-    const geometry=new THREE.ExtrudeGeometry(shape,{depth:thickness,bevelEnabled:false,steps:1});
-    geometry.translate(0,0,-thickness/2);
-    geometry.rotateX(-Math.PI/2);
-    return geometry;
-  };
-  const mainWing=wingGeometry(7.1,3.0,1.6,0.26,0.55);
-  const rightWing=new THREE.Mesh(mainWing,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
-  rightWing.position.set(0.7,-0.14,0.4);rightWing.rotation.z=0.06;
-  const leftWing=new THREE.Mesh(mainWing,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
-  leftWing.scale.x=-1;leftWing.position.set(-0.7,-0.14,0.4);leftWing.rotation.z=-0.06;
-  group.add(rightWing,leftWing);
-  // Flap panels on the wing trailing edge: visible control-surface movement as
-  // the flap lever comes down, instead of the wing looking identical at 0° and
-  // 30°.
-  const flapParts=[];
-  for (const side of [-1,1]) {
-    const hinge=new THREE.Group();
-    hinge.position.set(side*3.7,-0.18,-1.12);
-    const flap=new THREE.Mesh(new THREE.BoxGeometry(2.4,0.06,0.46),material(0xe4e8ea,0.34,0.4,{side:THREE.DoubleSide}));
-    flap.position.z=-0.24;
+// Thirteen silhouettes share this table: each fleet entry names one, so the
+// 3D shape changes with the aircraft instead of only the paint.
+const AIRCRAFT_SHAPES = Object.freeze({
+  prop: {
+    length: 1, width: 1,
+    wing: { span: 7.1, root: 3.0, tip: 1.6, sweep: 0.55, thick: 0.26, y: -0.14, x: 0.7, dihedral: 0.06, rows: 1, gap: 0 },
+    tail: { span: 2.5, root: 1.9, tip: 1.0, sweep: 0.32, y: 0.2, z: -5.1 },
+    fin: { height: 2.4, lead: 1.4, top: 2.5, base: 2.9, y: 0.5, z: -3.9 },
+    engine: { type: 'prop', count: 1, blades: 3 }, gear: 'tricycle'
+  },
+  highwing: {
+    length: 1.02, width: 1.03,
+    wing: { span: 7.8, root: 3.2, tip: 1.7, sweep: 0.3, thick: 0.24, y: 0.68, x: 0.55, dihedral: 0.02, rows: 1, gap: 0, struts: true },
+    tail: { span: 2.7, root: 2.0, tip: 1.1, sweep: 0.2, y: 0.28, z: -5.0 },
+    fin: { height: 2.1, lead: 1.2, top: 2.2, base: 2.6, y: 0.55, z: -4.2 },
+    engine: { type: 'prop', count: 1, blades: 3 }, gear: 'tricycle'
+  },
+  taildragger: {
+    length: 0.92, width: 0.95,
+    wing: { span: 7.0, root: 3.4, tip: 1.8, sweep: 0.16, thick: 0.24, y: 0.62, x: 0.55, dihedral: 0.03, rows: 1, gap: 0, struts: true },
+    tail: { span: 2.8, root: 2.1, tip: 1.2, sweep: 0.12, y: 0.24, z: -4.9 },
+    fin: { height: 1.9, lead: 1.0, top: 2.0, base: 2.4, y: 0.5, z: -4.3 },
+    engine: { type: 'prop', count: 1, blades: 2 }, gear: 'tailwheel'
+  },
+  biplane: {
+    length: 1, width: 0.98,
+    wing: { span: 6.2, root: 2.8, tip: 2.4, sweep: 0.05, thick: 0.2, y: 0.35, x: 0.5, dihedral: 0.02, rows: 2, gap: 1.25 },
+    tail: { span: 2.6, root: 1.9, tip: 1.2, sweep: 0.1, y: 0.24, z: -4.9 },
+    fin: { height: 2.2, lead: 1.3, top: 2.3, base: 2.7, y: 0.5, z: -4.0 },
+    engine: { type: 'prop', count: 1, blades: 2 }, gear: 'tailwheel'
+  },
+  seaplane: {
+    length: 1.06, width: 1.05,
+    wing: { span: 8.0, root: 3.3, tip: 1.8, sweep: 0.3, thick: 0.24, y: 0.66, x: 0.6, dihedral: 0.02, rows: 1, gap: 0, struts: true },
+    tail: { span: 2.7, root: 2.0, tip: 1.1, sweep: 0.2, y: 0.3, z: -5.0 },
+    fin: { height: 2.1, lead: 1.2, top: 2.2, base: 2.6, y: 0.55, z: -4.2 },
+    engine: { type: 'prop', count: 1, blades: 3 }, gear: 'float'
+  },
+  stunt: {
+    length: 0.9, width: 0.92,
+    wing: { span: 4.8, root: 2.4, tip: 1.5, sweep: 0.12, thick: 0.22, y: 0.02, x: 0.4, dihedral: 0.005, rows: 1, gap: 0 },
+    tail: { span: 2.2, root: 1.7, tip: 1.2, sweep: 0.1, y: 0.2, z: -4.6 },
+    fin: { height: 2.0, lead: 1.2, top: 2.1, base: 2.4, y: 0.45, z: -3.9 },
+    engine: { type: 'prop', count: 1, blades: 2, bigSpinner: true }, gear: 'tailwheel'
+  },
+  glider: {
+    length: 1.12, width: 0.78,
+    wing: { span: 10.4, root: 2.2, tip: 0.9, sweep: 0.3, thick: 0.14, y: 0.42, x: 0.35, dihedral: 0.1, rows: 1, gap: 0 },
+    tail: { span: 2.0, root: 1.3, tip: 0.7, sweep: 0.2, y: 2.15, z: -4.9 },
+    fin: { height: 2.3, lead: 1.2, top: 2.4, base: 2.6, y: 0.2, z: -4.6 },
+    engine: { type: 'none', count: 0 }, gear: 'monowheel'
+  },
+  jet: {
+    length: 1, width: 1,
+    wing: { span: 7.1, root: 3.0, tip: 1.6, sweep: 0.55, thick: 0.24, y: -0.14, x: 0.7, dihedral: 0.06, rows: 1, gap: 0 },
+    tail: { span: 2.5, root: 1.9, tip: 1.0, sweep: 0.32, y: 0.2, z: -5.1 },
+    fin: { height: 2.4, lead: 1.4, top: 2.5, base: 2.9, y: 0.5, z: -3.9 },
+    engine: { type: 'jet', xs: [2.35], y: -0.32, z: 0.9, radius: 0.58, length: 2.8 }, gear: 'tricycle'
+  },
+  airliner: {
+    length: 1.42, width: 1.16,
+    wing: { span: 8.9, root: 4.2, tip: 1.7, sweep: 1.95, thick: 0.3, y: -0.22, x: 0.5, dihedral: 0.05, rows: 1, gap: 0, winglet: 0.6 },
+    tail: { span: 3.6, root: 2.6, tip: 1.2, sweep: 0.95, y: 0.3, z: -6.6 },
+    fin: { height: 3.3, lead: 1.7, top: 3.0, base: 3.9, y: 0.55, z: -6.0 },
+    engine: { type: 'jet', xs: [3.3], y: -0.62, z: 0.9, radius: 0.62, length: 2.6 }, gear: 'tricycle'
+  },
+  cargo: {
+    length: 1.46, width: 1.26,
+    wing: { span: 9.2, root: 4.4, tip: 1.7, sweep: 1.15, thick: 0.34, y: 0.82, x: 0.5, dihedral: 0.01, rows: 1, gap: 0, struts: false },
+    tail: { span: 3.5, root: 2.5, tip: 1.2, sweep: 0.6, y: 0.4, z: -6.2 },
+    fin: { height: 3.0, lead: 1.6, top: 2.9, base: 3.5, y: 0.6, z: -5.8 },
+    engine: { type: 'jet', xs: [2.7, 4.05], y: 0.16, z: 0.6, radius: 0.46, length: 2.2 }, gear: 'tricycle'
+  },
+  delta: {
+    length: 1.3, width: 0.96,
+    wing: { span: 5.6, root: 7.2, tip: 1.5, sweep: 3.7, thick: 0.2, y: -0.06, x: 0.3, dihedral: 0, rows: 1, gap: 0 },
+    tail: { span: 2.0, root: 1.5, tip: 0.8, sweep: 0.6, y: 0.1, z: -5.6 },
+    fin: { height: 2.7, lead: 1.6, top: 2.6, base: 3.4, y: 0.45, z: -4.2 },
+    engine: { type: 'jet', xs: [0], y: 0, z: -5.2, radius: 0.5, length: 1.6 }, gear: 'tricycle'
+  },
+  trijet: {
+    length: 1.34, width: 1.08,
+    wing: { span: 8.2, root: 3.6, tip: 1.5, sweep: 1.6, thick: 0.28, y: -0.2, x: 0.5, dihedral: 0.04, rows: 1, gap: 0 },
+    tail: { span: 3.2, root: 2.3, tip: 1.1, sweep: 0.8, y: 2.4, z: -6.2 },
+    fin: { height: 2.9, lead: 1.5, top: 2.8, base: 3.3, y: 0.5, z: -5.7 },
+    engine: { type: 'jet', xs: [3.0], y: -0.55, z: 0.7, radius: 0.5, length: 2.3, third: { y: 1.5, z: -5.4, radius: 0.42 } }, gear: 'tricycle'
+  },
+  sst: {
+    length: 1.6, width: 1,
+    wing: { span: 6.4, root: 8.4, tip: 1.2, sweep: 4.4, thick: 0.18, y: -0.12, x: 0.3, dihedral: 0, rows: 1, gap: 0 },
+    tail: { span: 1.6, root: 1.2, tip: 0.6, sweep: 0.5, y: 0.1, z: -6.6 },
+    fin: { height: 3.4, lead: 2.0, top: 3.2, base: 4.0, y: 0.4, z: -4.6 },
+    engine: { type: 'jet', xs: [2.45, 3.55], y: -0.55, z: -0.4, radius: 0.4, length: 2.4, needle: true }, gear: 'tricycle'
+  }
+});
+
+function wingPanelGeometry(span, rootChord, tipChord, thickness, sweep) {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, -rootChord / 2);
+  shape.lineTo(span, -tipChord / 2 - sweep);
+  shape.lineTo(span, tipChord / 2 - sweep);
+  shape.lineTo(0, rootChord / 2);
+  shape.closePath();
+  const geometry = new THREE.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false, steps: 1 });
+  geometry.translate(0, 0, -thickness / 2);
+  geometry.rotateX(-Math.PI / 2);
+  return geometry;
+}
+
+function createAircraftModel(options = {}) {
+  const style = options.style && Object.prototype.hasOwnProperty.call(AIRCRAFT_SHAPES, options.style) ? options.style : 'prop';
+  const shape = AIRCRAFT_SHAPES[style];
+  const group = new THREE.Group();
+  group.name = 'prop_aircraft';
+  group.rotation.order = 'YXZ';
+  group.userData.style = style;
+  const bodyColor = options.color ?? 0xf2f4f6;
+  // Clear coat over the paint is what makes a plane read as painted metal in
+  // the sun: one hard highlight instead of a flat, matte shell.
+  const paint = material(bodyColor, 0.34, 0.32, { clearcoat: 0.55, clearcoatRoughness: 0.18, envMapIntensity: 1.2 });
+  const accent = material(options.accent ?? 0xd8412f, 0.38, 0.28, { clearcoat: 0.45, clearcoatRoughness: 0.22, envMapIntensity: 1.15 });
+  const wingPaint = material(bodyColor, 0.3, 0.42, { side: THREE.DoubleSide, clearcoat: 0.5, clearcoatRoughness: 0.18, envMapIntensity: 1.2 });
+  const glass = new THREE.MeshPhysicalMaterial({
+    color: 0x9fc4d6, roughness: 0.05, metalness: 0.05, transparent: true, opacity: 0.5,
+    clearcoat: 1, clearcoatRoughness: 0.05, envMapIntensity: 1.6, side: THREE.DoubleSide
+  });
+  const metal = material(0xa8b4bb, 0.24, 0.85, { envMapIntensity: 1.3 });
+  const dark = material(0x1d2429, 0.7, 0.3);
+  const rubber = material(0x15191c, 0.92, 0.04);
+  const lengthScale = shape.length;
+  const widthScale = shape.width;
+
+  const profile = [[0.06, -6.4], [0.44, -5.6], [0.58, -4.2], [0.78, -2.4], [0.94, -0.6], [0.96, 1.1], [0.86, 2.4], [0.62, 3.3], [0.3, 3.9]]
+    .map(([r, y]) => new THREE.Vector2(r * widthScale, y * lengthScale));
+  const fuselageGeometry = new THREE.LatheGeometry(profile, 24);
+  fuselageGeometry.rotateX(Math.PI / 2);
+  fuselageGeometry.computeVertexNormals();
+  const fuselage = new THREE.Mesh(fuselageGeometry, paint);
+  fuselage.castShadow = true;
+  fuselage.receiveShadow = true;
+  group.add(fuselage);
+
+  // Wings, in one or two rows (the biplane stacks two).
+  for (let row = 0; row < shape.wing.rows; row++) {
+    const rowScale = 1 - row * 0.1;
+    const rowY = shape.wing.y + row * shape.wing.gap;
+    const geometry = wingPanelGeometry(shape.wing.span * rowScale, shape.wing.root * rowScale, shape.wing.tip * rowScale, shape.wing.thick, shape.wing.sweep * rowScale);
+    for (const side of [-1, 1]) {
+      const panel = new THREE.Mesh(geometry, wingPaint);
+      panel.position.set(side * shape.wing.x, rowY, 0.4);
+      panel.rotation.z = side * shape.wing.dihedral;
+      panel.scale.x = side;
+      panel.castShadow = true;
+      group.add(panel);
+      if (row === 0 && shape.wing.winglet) {
+        const winglet = new THREE.Mesh(new THREE.BoxGeometry(0.12, shape.wing.winglet, 1.5), accent);
+        winglet.position.set(side * (shape.wing.x + shape.wing.span), rowY + shape.wing.winglet / 2, -0.35);
+        group.add(winglet);
+      }
+    }
+  }
+  if (shape.wing.struts) {
+    for (const side of [-1, 1]) {
+      for (const [sx, tilt] of [[1.5, 0.36], [2.9, 0.3]]) {
+        const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 1.1, 8), metal);
+        strut.position.set(side * sx, shape.wing.y - 0.42, 0.55);
+        strut.rotation.z = side * tilt;
+        group.add(strut);
+      }
+    }
+  }
+  if (shape.wing.rows > 1) {
+    // Interplane struts join the two biplane wings at the tips.
+    for (const side of [-1, 1]) {
+      for (const x of [1.5, 3.4]) {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.08, shape.wing.gap, 0.08), metal);
+        strut.position.set(side * x, shape.wing.y + shape.wing.gap / 2, 0.35);
+        group.add(strut);
+      }
+    }
+  }
+
+  // Flap panels on the trailing edge, animated by the flap lever.
+  const flapParts = [];
+  for (const side of [-1, 1]) {
+    const hinge = new THREE.Group();
+    hinge.position.set(side * shape.wing.span * 0.5, shape.wing.y - 0.05, -shape.wing.root * 0.34);
+    const flap = new THREE.Mesh(new THREE.BoxGeometry(shape.wing.span * 0.3, 0.055, 0.46), wingPaint);
+    flap.position.z = -0.24;
     hinge.add(flap);
     group.add(hinge);
     flapParts.push(hinge);
   }
-  group.userData.flapParts=flapParts;
-  const finShape=new THREE.Shape();
-  finShape.moveTo(0,0);finShape.lineTo(1.4,2.4);finShape.lineTo(2.5,2.4);finShape.lineTo(2.9,0);finShape.closePath();
-  const finGeometry=new THREE.ExtrudeGeometry(finShape,{depth:0.2,bevelEnabled:false});
-  finGeometry.translate(0,0,-0.1);
-  finGeometry.rotateY(Math.PI/2);
-  const fin=new THREE.Mesh(finGeometry,paint);
-  fin.position.set(0,0.5,-3.9);group.add(fin);
-  const tailWingGeometry=wingGeometry(2.5,1.9,1.0,0.16,0.32);
-  const tailRight=new THREE.Mesh(tailWingGeometry,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
-  tailRight.position.set(0.2,0.2,-5.1);
-  const tailLeft=new THREE.Mesh(tailWingGeometry,material(0xf2f4f6,0.3,0.45,{side:THREE.DoubleSide}));
-  tailLeft.scale.x=-1;tailLeft.position.set(-0.2,0.2,-5.1);
-  group.add(tailRight,tailLeft);
-  const canopy=new THREE.Mesh(new THREE.SphereGeometry(1,20,14),glass);
-  canopy.scale.set(0.8,0.52,1.9);canopy.position.set(0,0.52,0.15);group.add(canopy);
-  if (isJet) {
-    // Twinline jet nacelles make the top hangar aircraft read as a different
-    // machine from the prop trainers, not just a different paint job.
+
+  const finGeometry = new THREE.Shape();
+  finGeometry.moveTo(0, 0);
+  finGeometry.lineTo(shape.fin.lead, shape.fin.height);
+  finGeometry.lineTo(shape.fin.top, shape.fin.height);
+  finGeometry.lineTo(shape.fin.base, 0);
+  finGeometry.closePath();
+  const fin = new THREE.Mesh(new THREE.ExtrudeGeometry(finGeometry, { depth: 0.2, bevelEnabled: false }), paint);
+  fin.geometry.translate(0, 0, -0.1);
+  fin.geometry.rotateY(Math.PI / 2);
+  fin.position.set(0, shape.fin.y, shape.fin.z);
+  fin.castShadow = true;
+  group.add(fin);
+
+  const tailGeometry = wingPanelGeometry(shape.tail.span, shape.tail.root, shape.tail.tip, 0.16, shape.tail.sweep);
+  for (const side of [-1, 1]) {
+    const panel = new THREE.Mesh(tailGeometry, wingPaint);
+    panel.position.set(side * 0.2, shape.tail.y, shape.tail.z);
+    panel.scale.x = side;
+    group.add(panel);
+  }
+  // A red beacon on the fin top is visible from the chase camera and at night.
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff4a4a, toneMapped: false }));
+  beacon.position.set(0, shape.fin.y + shape.fin.height + 0.06, shape.fin.z + 0.25);
+  group.add(beacon);
+
+  const canopyScale = shape.canopy || { x: 0.8, y: 0.52, z: 1.9, py: 0.52, pz: 0.15 };
+  const canopy = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), glass);
+  canopy.scale.set(canopyScale.x * widthScale, canopyScale.y, canopyScale.z * lengthScale);
+  canopy.position.set(0, canopyScale.py, canopyScale.pz * lengthScale);
+  group.add(canopy);
+
+  const propellers = [];
+  const addPropeller = (x, y, z, radius, blades, spinnerColor) => {
+    const spinner = new THREE.Mesh(new THREE.ConeGeometry(radius * 0.34, radius * 0.8, 16), spinnerColor);
+    spinner.rotation.x = Math.PI / 2;
+    spinner.position.set(x, y, z + 0.32);
+    const propeller = new THREE.Group();
+    propeller.position.set(x, y, z + 0.36);
+    for (let b = 0; b < blades; b++) {
+      const holder = new THREE.Group();
+      holder.rotation.z = b * Math.PI * 2 / blades;
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(0.13, radius * 2, 0.05), dark);
+      blade.position.y = radius;
+      holder.add(blade);
+      propeller.add(holder);
+    }
+    group.add(spinner, propeller);
+    propellers.push(propeller);
+  };
+
+  const engine = shape.engine;
+  if (engine.type === 'prop') {
+    const noseScale = engine.bigSpinner ? 1.15 : 1;
+    const cowl = new THREE.Mesh(new THREE.CylinderGeometry(0.5 * noseScale, 0.54 * noseScale, 1.0, 18), paint);
+    cowl.rotation.x = Math.PI / 2;
+    cowl.position.set(0, 0, 3.35 * lengthScale);
+    cowl.castShadow = true;
+    group.add(cowl);
+    addPropeller(0, 0, 3.9 * lengthScale, engine.bigSpinner ? 1.35 : 1.2, engine.blades || 3, accent);
+  } else if (engine.type === 'jet') {
     for (const side of [-1, 1]) {
-      const nacelle = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.62, 2.8, 16), paint);
+      for (const spread of engine.xs) {
+        const x = side * spread;
+        const radius = engine.radius;
+        if (!spread) {
+          // A centre engine sits in the tail pipe, not under a wing.
+          continue;
+        }
+        const nacelle = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius * 1.08, engine.length, 18), paint);
+        nacelle.rotation.x = Math.PI / 2;
+        nacelle.position.set(x, engine.y, engine.z);
+        nacelle.castShadow = true;
+        const intake = new THREE.Mesh(new THREE.CircleGeometry(radius * 0.84, 18), dark);
+        intake.position.set(x, engine.y, engine.z + engine.length / 2 + 0.01);
+        const exhaust = new THREE.Mesh(new THREE.CircleGeometry(radius * 0.58, 16), new THREE.MeshBasicMaterial({ color: 0x28323a }));
+        exhaust.rotation.y = Math.PI;
+        exhaust.position.set(x, engine.y, engine.z - engine.length / 2 - 0.01);
+        const pylon = new THREE.Mesh(new THREE.BoxGeometry(0.16, Math.max(0.1, engine.y - shape.wing.y), engine.length * 0.5), paint);
+        pylon.position.set(x, (engine.y + shape.wing.y) / 2, engine.z + 0.2);
+        group.add(nacelle, intake, exhaust, pylon);
+      }
+    }
+    if (engine.third) {
+      const third = engine.third;
+      const nacelle = new THREE.Mesh(new THREE.CylinderGeometry(third.radius, third.radius * 1.1, 2.2, 16), paint);
       nacelle.rotation.x = Math.PI / 2;
-      nacelle.position.set(side * 2.35, -0.32, 0.9);
-      nacelle.castShadow = true;
-      const intake = new THREE.Mesh(new THREE.CircleGeometry(0.49, 18), dark);
-      intake.position.set(side * 2.35, -0.32, 2.31);
-      const exhaust = new THREE.Mesh(new THREE.CircleGeometry(0.36, 18), new THREE.MeshBasicMaterial({ color: 0x28323a }));
-      exhaust.position.set(side * 2.35, -0.32, -0.51);
-      exhaust.rotation.y = Math.PI;
-      group.add(nacelle, intake, exhaust);
+      nacelle.position.set(0, third.y, third.z);
+      const intake = new THREE.Mesh(new THREE.CircleGeometry(third.radius * 0.8, 14), dark);
+      intake.position.set(0, third.y, third.z + 1.1);
+      group.add(nacelle, intake);
     }
-  } else {
-    const cowl=new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.54,1.0,18),paint);
-    cowl.rotation.x=Math.PI/2;cowl.position.set(0,0,3.35);group.add(cowl);
-    const spinner=new THREE.Mesh(new THREE.ConeGeometry(0.3,0.62,16),accent);
-    spinner.rotation.x=Math.PI/2;spinner.position.set(0,0,4.02);group.add(spinner);
-    const propeller=new THREE.Group();
-    propeller.position.set(0,0,4.05);
-    for (let b=0;b<3;b++) {
-      const holder=new THREE.Group();
-      holder.rotation.z=b*Math.PI*2/3;
-      const blade=new THREE.Mesh(new THREE.BoxGeometry(0.13,2.4,0.05),dark);
-      blade.position.y=1.2;
-      holder.add(blade);propeller.add(holder);
+    if (engine.spreadCenter || engine.needle) {
+      // Delta and SST airframes hide the engine in the tail.
+      const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.34, 1.6, 16), dark);
+      nozzle.rotation.x = Math.PI / 2;
+      nozzle.position.set(0, 0, -5.4 * lengthScale);
+      group.add(nozzle);
     }
-    group.add(propeller);group.userData.propeller=propeller;
   }
-  const gearParts=[];
-  for (const [x,z,strutY] of [[-1.5,-0.4,-0.62],[1.5,-0.4,-0.62],[0,2.9,-0.58]]) {
-    const strut=new THREE.Mesh(new THREE.CylinderGeometry(0.055,0.055,0.95,8),metal);
-    strut.position.set(x,strutY,z);
-    const wheelMesh=new THREE.Mesh(new THREE.TorusGeometry(0.25,0.1,8,14),dark);
-    wheelMesh.rotation.y=Math.PI/2;wheelMesh.position.set(x,strutY-0.5,z);
-    group.add(strut,wheelMesh);
-    gearParts.push(strut,wheelMesh);
+  if (engine.needle) {
+    const needle = new THREE.Mesh(new THREE.ConeGeometry(0.3, 2.2, 16), paint);
+    needle.rotation.x = Math.PI / 2;
+    needle.position.set(0, 0, 4.7 * lengthScale);
+    group.add(needle);
   }
-  // Retraction is visual only: the gear legs and wheels disappear when the
-  // lever is up, which is what the chase camera should see.
-  group.userData.gearParts=gearParts;
-  for (const side of [-1,1]) {
-    const stripe=new THREE.Mesh(new THREE.BoxGeometry(0.05,0.2,6.2),accent);
-    stripe.position.set(side*0.9,0.04,-0.9);
+  if (propellers.length) {
+    group.userData.propeller = propellers[0];
+    group.userData.propellers = propellers;
+  }
+
+  // Landing gear: tricycle, tailwheel, floats, or a single glider wheel.
+  const gearParts = [];
+  const addWheel = (x, y, z, radius) => {
+    const tyre = new THREE.Mesh(new THREE.TorusGeometry(radius, radius * 0.4, 8, 16), rubber);
+    tyre.rotation.y = Math.PI / 2;
+    tyre.position.set(x, y, z);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.5, radius * 0.5, 0.16, 12), metal);
+    hub.rotation.z = Math.PI / 2;
+    hub.position.set(x, y, z);
+    group.add(tyre, hub);
+    gearParts.push(tyre, hub);
+  };
+  const addStrut = (x, y, z, height, thickness) => {
+    const strut = new THREE.Mesh(new THREE.CylinderGeometry(thickness, thickness, height, 8), metal);
+    strut.position.set(x, y, z);
+    group.add(strut);
+    gearParts.push(strut);
+  };
+  if (shape.gear === 'tricycle') {
+    for (const [x, z, wheelRadius] of [[-1.5, -0.4, 0.25], [1.5, -0.4, 0.25], [0, 2.9, 0.22]]) {
+      addStrut(x, -0.62, z, 0.95, 0.055);
+      addWheel(x, -1.12, z, wheelRadius);
+    }
+    for (const x of [-1.5, 1.5]) addStrut(x, -0.72, -0.4, 0.05, 0.06);
+  } else if (shape.gear === 'tailwheel') {
+    for (const x of [-1.6, 1.6]) {
+      addStrut(x, -0.62, -0.5, 1.0, 0.06);
+      addWheel(x, -1.16, -0.5, 0.3);
+    }
+    addStrut(0, -0.2, -4.1, 0.7, 0.05);
+    addWheel(0, -0.58, -4.1, 0.16);
+  } else if (shape.gear === 'monowheel') {
+    addWheel(0, -0.78, 0.4, 0.26);
+    addStrut(0, -0.4, 0.4, 0.7, 0.05);
+  } else if (shape.gear === 'float') {
+    for (const side of [-1, 1]) {
+      const float = new THREE.Mesh(new THREE.CapsuleGeometry(0.34, 7.2, 6, 12), paint);
+      float.rotation.x = Math.PI / 2;
+      float.position.set(side * 1.4, -1.5, 0.1);
+      float.castShadow = true;
+      const step = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.18, 2.2), metal);
+      step.position.set(side * 1.4, -1.72, 1.1);
+      group.add(float, step);
+      gearParts.push(float, step);
+      for (const z of [-0.9, 0.9]) {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.9, 8), metal);
+        leg.position.set(side * 1.05, -0.35, z);
+        leg.rotation.z = side * 0.22;
+        group.add(leg);
+        gearParts.push(leg);
+      }
+    }
+  }
+
+  // Fuselage accent stripes.
+  for (const side of [-1, 1]) {
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.2, 6.2 * lengthScale), accent);
+    stripe.position.set(side * 0.9 * widthScale, 0.04, -0.9 * lengthScale);
     group.add(stripe);
   }
-  const portNav=new THREE.Mesh(new THREE.SphereGeometry(0.08,8,6),new THREE.MeshBasicMaterial({color:0xff2d3f,toneMapped:false}));
-  portNav.position.set(-7.8,0.2,0.1);
-  const starNav=new THREE.Mesh(new THREE.SphereGeometry(0.08,8,6),new THREE.MeshBasicMaterial({color:0x2dff86,toneMapped:false}));
-  starNav.position.set(7.8,0.2,0.1);
-  group.add(portNav,starNav);
+  const wingTipX = shape.wing.x + shape.wing.span;
+  const portNav = new THREE.Mesh(new THREE.SphereGeometry(0.085, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff2d3f, toneMapped: false }));
+  portNav.position.set(-wingTipX, shape.wing.y + 0.2, 0.1);
+  const starNav = new THREE.Mesh(new THREE.SphereGeometry(0.085, 8, 6), new THREE.MeshBasicMaterial({ color: 0x2dff86, toneMapped: false }));
+  starNav.position.set(wingTipX, shape.wing.y + 0.2, 0.1);
+  const strobe = new THREE.Mesh(new THREE.SphereGeometry(0.07, 6, 5), new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
+  strobe.position.set(0, -0.5, -5.2 * lengthScale);
+  group.add(portNav, starNav, strobe);
+
+  group.userData.flapParts = flapParts;
+  group.userData.gearParts = gearParts;
   group.scale.setScalar(VEHICLE_SIZE_SCALE);
-  group.userData.collisionHalfWidth=CITY_PLANE_HALF_WIDTH;
-  group.userData.collisionHalfLength=CITY_PLANE_HALF_LENGTH;
-  group.userData.collisionHalfHeight=1.2*VEHICLE_SIZE_SCALE;
-  group.userData.massKg=1150;
-  group.userData.kind='plane';
+  group.userData.collisionHalfWidth = Math.max(CITY_PLANE_HALF_WIDTH, wingTipX * 0.5 * VEHICLE_SIZE_SCALE);
+  group.userData.collisionHalfLength = Math.max(CITY_PLANE_HALF_LENGTH, 5.2 * lengthScale * VEHICLE_SIZE_SCALE);
+  group.userData.collisionHalfHeight = 1.2 * VEHICLE_SIZE_SCALE;
+  group.userData.massKg = 1150;
+  group.userData.kind = 'plane';
   return group;
 }
 
@@ -7490,7 +7831,7 @@ function spawnCitySpecialVehicles() {
     const strip=cityRunwaySpawn(150);
     if (strip) {
       const aircraftSpec=selectedPlaneSpec();
-      cityPlaneRig=createAircraftModel({color:aircraftSpec.color,accent:aircraftSpec.accent,jet:aircraftSpec.jet});
+      cityPlaneRig=createAircraftModel({color:aircraftSpec.color,accent:aircraftSpec.accent,jet:aircraftSpec.jet,style:aircraftSpec.style});
       cityPlaneRig.position.set(strip.x,strip.y,strip.z);
       cityPlaneHome={x:strip.x,y:strip.y,z:strip.z,heading:strip.heading};
       cityPlaneRig.rotation.y=strip.heading;
@@ -10072,7 +10413,7 @@ function applySelectedAircraft() {
   const rotation = cityPlaneRig.rotation.clone();
   scene.remove(cityPlaneRig);
   const spec = selectedPlaneSpec();
-  cityPlaneRig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet });
+  cityPlaneRig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet, style: spec.style });
   cityPlaneRig.position.copy(position);
   cityPlaneRig.rotation.copy(rotation);
   cityPlaneRig.visible = true;
@@ -10704,7 +11045,7 @@ function multiplayerLabel(name) {
 function createMultiplayerRig(peer) {
   if (multiplayerRigs.has(peer.id)) return multiplayerRigs.get(peer.id);
   const spec = PLANES.find((plane) => plane.id === peer.planeId) || PLANES[0];
-  const rig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet });
+  const rig = createAircraftModel({ color: spec.color, accent: spec.accent, jet: spec.jet, style: spec.style });
   rig.name = 'multiplayer_aircraft';
   rig.rotation.order = 'YXZ';
   rig.position.set(peer.x, peer.y, peer.z);
@@ -12476,7 +12817,7 @@ function updateCityAircraft(dt, stats) {
 
   rig.position.y = planeAltitude + FLIGHT_VISUAL_LIFT;
   rig.rotation.set(-planePitch, planeHeading, -planeRoll);
-  if (rig.userData.propeller) rig.userData.propeller.rotation.z += dt * (7 + flightThrottle * 55);
+  for (const propeller of rig.userData.propellers || (rig.userData.propeller ? [rig.userData.propeller] : [])) propeller.rotation.z += dt * (7 + flightThrottle * 55);
   const gearVisible = planeGearDown || planeGrounded;
   for (const part of rig.userData.gearParts || []) part.visible = gearVisible;
   for (const hinge of rig.userData.flapParts || []) hinge.rotation.x = -planeFlaps * 0.62;
@@ -12493,7 +12834,7 @@ function updateCityAircraft(dt, stats) {
   // A first-person camera sits behind the spinning disc, where the dark blades
   // fill the centre of the screen. Hide the prop only in cockpit/hood views.
   const firstPersonView = !currentCameraMode().thirdPerson;
-  if (rig.userData.propeller) rig.userData.propeller.visible = !firstPersonView;
+  for (const propeller of rig.userData.propellers || (rig.userData.propeller ? [rig.userData.propeller] : [])) propeller.visible = !firstPersonView;
   // The chase view leans with the aircraft instead of staying dead level, so a
   // bank shows up in the horizon and a climb shows up in the frame.
   if (planeRoll !== 0 || planePitch !== 0) {
@@ -12572,6 +12913,23 @@ $('room-create')?.addEventListener('click', createPrivateRoom);
 $('room-join')?.addEventListener('click', joinPrivateRoom);
 syncMultiplayerSettings();
 $('graphics-quality').addEventListener('change',(event)=>applyGraphicsQuality(event.target.value));
+// Two presses, so one stray click cannot erase a career.
+$('reset-progress')?.addEventListener('click', () => {
+  const button = $('reset-progress');
+  if (button.dataset.armed !== '1') {
+    button.dataset.armed = '1';
+    button.textContent = 'PRESS AGAIN';
+    window.clearTimeout(button.armTimer);
+    button.armTimer = window.setTimeout(() => { button.dataset.armed = ''; button.textContent = 'RESET'; }, 6000);
+    return;
+  }
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('tr-')) localStorage.removeItem(key);
+    }
+  } catch { /* Storage may be disabled. */ }
+  location.reload();
+});
 $('road-mode-toggle').disabled = true;
 $('road-mode-toggle').setAttribute('aria-label', 'One-way traffic only');
 $('location-toggle').addEventListener('click', () => setLocation(locationIndex+1));
@@ -12970,6 +13328,7 @@ cityCarRig=player;
 setLocation(locationIndex);
 resetAtmosphere();
 applyGraphicsQuality(graphicsQuality);
+showSaveGuardNotice();
 refreshWallet();
 resize();
 // Vehicle libraries load after the menu is up (scheduleVehicleModelLoads), so

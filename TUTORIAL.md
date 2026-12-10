@@ -89,6 +89,40 @@ figure with a name tag over the head. When someone rides in your aircraft, you s
 them beside you in the cabin, with their name tag, and the room line says
 **ABOARD: name**.
 
+## The fleet
+
+**Hangar** on the main menu lists thirteen aircraft. Each one has its own 3D
+shape, not only its own paint:
+
+| Aircraft | Shape | Style |
+| --- | --- | --- |
+| Skyhawk 152 | low-wing trainer | start plane |
+| Cub 65 | taildragger | short strips |
+| Corsair 400 | high-wing tourer | fast cruiser |
+| Barnstormer | biplane | low and slow |
+| Aerobat 200 | short-wing aerobatic | rolls and loops |
+| Seafarer 180 | floatplane | water landings |
+| Sailplane S1 | long-wing glider | no engine |
+| Meridian Jet | twin-engine jet | 10 seats |
+| Skyliner 340 | airliner | 34 seats |
+| Freighter C5 | four-engine cargo | high wing |
+| Starfighter X | delta wing | very fast |
+| Trijet 900 | three engines | long range |
+| Concorde SST | supersonic delta | the top plane |
+
+## Saved progress and cheating
+
+Every saved value carries a signature. If someone opens the browser tools and
+edits a saved number, such as credits or owned planes, the game sees the bad
+signature. It deletes the edited value, uses the default instead and shows
+**EDITED SAVE DATA WAS RESET TO DEFAULTS**.
+
+To start again yourself, open **Settings** and press **Reset progress** twice.
+This wipes credits, planes, rank, contracts and settings.
+
+A check inside the page cannot stop every cheat. It does stop the common one:
+changing saved numbers in the browser tools.
+
 ## During a flight
 
 - The panel under the instruments shows the nearest strip, your distance to it
