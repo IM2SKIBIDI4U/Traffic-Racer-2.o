@@ -1245,7 +1245,7 @@ gltfLoader.register((parser) => new SpecularGlossinessExtension(parser));
 // can never cost the player a 404 or an invisible aircraft.
 const MODEL_MANIFEST_URL = './assets/models/manifest.json';
 const MODEL_DIRECTORY = './assets/models/';
-const modelPack = { airport: null, aircraft: {}, files: {} };
+const modelPack = { airport: null, airliner: null, aircraft: {}, files: {} };
 
 function loadModelManifest() {
   return fetch(MODEL_MANIFEST_URL, { cache: 'no-store' })
@@ -1253,14 +1253,19 @@ function loadModelManifest() {
     .then((manifest) => {
       if (!manifest) return modelPack;
       const jobs = [];
+      // One fetch per file: the airliner serves both the parked apron stand-in
+      // and the airliner class of the flyable fleet.
+      const downloads = new Map();
       const add = (file, store, key) => {
         if (typeof file !== 'string' || !file) return;
-        jobs.push(gltfLoader.loadAsync(MODEL_DIRECTORY + file).then((gltf) => {
+        if (!downloads.has(file)) downloads.set(file, gltfLoader.loadAsync(MODEL_DIRECTORY + file));
+        jobs.push(downloads.get(file).then((gltf) => {
           store[key] = gltf.scene;
           modelPack.files[key] = file;
         }).catch((error) => console.warn('Supplied model could not be loaded:', file, error)));
       };
       add(manifest.airport, modelPack, 'airport');
+      add(manifest.airliner, modelPack, 'airliner');
       for (const [planeId, file] of Object.entries(manifest.aircraft || {})) add(file, modelPack.aircraft, planeId);
       return Promise.all(jobs).then(() => modelPack);
     })
@@ -1362,6 +1367,7 @@ function mountSuppliedAirportModel(airport) {
 function mountSuppliedModels() {
   if (cityPlaneRig) mountSuppliedAircraftModel(cityPlaneRig, selectedPlane);
   for (const airport of cityIntlAirports) mountSuppliedAirportModel(airport);
+  for (const rig of parkedAirlinerRigs) mountSuppliedParkedAirliner(rig);
 }
 loadModelManifest().then(mountSuppliedModels);
 
@@ -1382,15 +1388,18 @@ const TRAFFIC_MODEL_URLS = [
 // A file that is not published gives 404 at once, and the log of a browser dock
 // or a proxy fills with errors. The local copy is kept in a list of files this
 // host does not have, and the next visit tries only the mirror hosts.
+// The list lives for one visit only: a file added to the folder later must be
+// tried again on the next load instead of staying on the skip list for ever.
 const MISSING_LOCAL_KEY = 'open-sky-missing-local-files';
 function missingLocalFiles() {
-  try { return new Set(JSON.parse(localStorage.getItem(MISSING_LOCAL_KEY) || '[]')); } catch { return new Set(); }
+  try { return new Set(JSON.parse(sessionStorage.getItem(MISSING_LOCAL_KEY) || '[]')); } catch { return new Set(); }
 }
 function noteLocalFileMissing(url) {
   if (!url || !url.startsWith('./')) return;
   const list = missingLocalFiles();
   list.add(url);
-  try { localStorage.setItem(MISSING_LOCAL_KEY, JSON.stringify([...list].slice(-20))); } catch { /* storage may be off */ }
+  try { sessionStorage.setItem(MISSING_LOCAL_KEY, JSON.stringify([...list].slice(-20))); } catch { /* storage may be off */ }
+  try { localStorage.removeItem(MISSING_LOCAL_KEY); } catch { /* storage may be off */ }
 }
 function sourceUrlIfPresent(url) {
   if (url && url.startsWith('./') && missingLocalFiles().has(url)) return null;
@@ -7116,17 +7125,70 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 button.addEventListener(type, release);
 }
 });
+// The pilot on foot is a jointed figure: shoulders, elbows, hips and knees are
+// separate pivots, so the walk swings the arms, bends the knees and lifts the
+// shoulders instead of sliding a capsule down the pavement. About twenty small
+// meshes per person keeps it cheap, and only walkers near the camera exist.
 function createCityAvatar() {
   const avatar=new THREE.Group();
-  const shirt=new THREE.MeshStandardMaterial({color:0x2877b9,roughness:0.9});
-  const pants=new THREE.MeshStandardMaterial({color:0x252b35,roughness:1});
-  const skin=new THREE.MeshStandardMaterial({color:0xc58d68,roughness:0.9});
-  const torso=new THREE.Mesh(new THREE.CapsuleGeometry(0.34,0.62,4,8),shirt);
-  torso.position.y=1.18;avatar.add(torso);
-  const head=new THREE.Mesh(new THREE.SphereGeometry(0.23,12,10),skin);
-  head.position.y=1.83;avatar.add(head);
-  const legs=new THREE.Mesh(new THREE.BoxGeometry(0.48,0.72,0.28),pants);
-  legs.position.y=0.48;avatar.add(legs);
+  const bob=new THREE.Group();
+  bob.name='avatar_bob';
+  avatar.add(bob);
+  const shirt=material(0x2f7fc1,0.78,0.03);
+  const jacket=material(0x1b3a57,0.72,0.05);
+  const pants=material(0x2b313b,0.92,0.02);
+  const skin=material(0xc78a63,0.86,0);
+  const hair=material(0x241c17,0.95,0);
+  const shoe=material(0x15181b,0.6,0.06);
+  const sole=material(0xdcd9d2,0.85,0.02);
+  const cap=material(0xe8edf2,0.7,0.04);
+  const strap=material(0x30373d,0.8,0.05);
+  const part=(geometry,mat,x,y,z,parent=bob)=>{
+    const mesh=new THREE.Mesh(geometry,mat);
+    mesh.position.set(x,y,z);
+    mesh.castShadow=true;mesh.receiveShadow=true;
+    parent.add(mesh);
+    return mesh;
+  };
+  // Torso: waist, chest, shoulder line, then the uniform jacket and belt.
+  part(new THREE.CapsuleGeometry(0.235,0.3,5,12),pants,0,0.99,0).scale.set(1.05,0.9,0.74);
+  part(new THREE.CapsuleGeometry(0.255,0.34,6,12),shirt,0,1.3,0).scale.set(1.02,1,0.72);
+  part(new THREE.CapsuleGeometry(0.262,0.12,5,12),jacket,0,1.42,-0.01).scale.set(1.06,1,0.76);
+  part(new THREE.CylinderGeometry(0.245,0.25,0.1,12),strap,0,1.03,0).scale.set(1.02,1,0.76);
+  part(new THREE.BoxGeometry(0.1,0.08,0.03),material(0xd8b03c,0.4,0.7),0,1.03,0.19);
+  // Shoulder straps and a small flight bag over one shoulder.
+  for(const side of [-1,1]) part(new THREE.BoxGeometry(0.06,0.3,0.04),strap,side*0.11,1.3,0.18);
+  part(new THREE.CapsuleGeometry(0.13,0.16,4,8),strap,0.24,1.18,-0.16);
+  // Neck and head, with hair swept back and a peaked cap for the uniform.
+  part(new THREE.CylinderGeometry(0.075,0.085,0.1,10),skin,0,1.55,0);
+  part(new THREE.SphereGeometry(0.125,14,12),skin,0,1.68,0).scale.set(0.94,1.06,0.96);
+  part(new THREE.SphereGeometry(0.128,14,10,0,Math.PI*2,0,Math.PI*0.55),hair,0,1.69,-0.004).scale.set(0.98,1,1);
+  part(new THREE.SphereGeometry(0.135,14,8,0,Math.PI*2,0,Math.PI*0.34),cap,0,1.715,0).scale.set(1.02,0.82,1.04);
+  part(new THREE.BoxGeometry(0.19,0.02,0.1),cap,0,1.7,0.12);
+  for(const side of [-1,1]) part(new THREE.SphereGeometry(0.022,6,6),material(0x1a1a1a,0.4,0.1),side*0.045,1.69,0.115);
+  // Limbs. Each group is a pivot at the joint, so a rotation swings the part
+  // below it the way a real arm or leg swings.
+  const limb=(x,y,z,parent=bob)=>{const pivot=new THREE.Group();pivot.position.set(x,y,z);parent.add(pivot);return pivot;};
+  const arms=[],legs=[],knees=[];
+  for(const side of [-1,1]){
+    const shoulder=limb(side*0.235,1.44,0);
+    part(new THREE.CapsuleGeometry(0.068,0.2,4,8),shirt,0,-0.12,0,shoulder);
+    const elbow=limb(0,-0.24,0,shoulder);
+    part(new THREE.CapsuleGeometry(0.058,0.18,4,8),skin,0,-0.12,0,elbow);
+    const hand=part(new THREE.SphereGeometry(0.057,8,7),skin,0,-0.245,0.01,elbow);
+    hand.scale.set(0.9,1.15,0.7);
+    arms.push({shoulder,elbow,side});
+    const hip=limb(side*0.105,0.96,0);
+    part(new THREE.CapsuleGeometry(0.088,0.24,4,10),pants,0,-0.16,0,hip);
+    const knee=limb(0,-0.33,0,hip);
+    part(new THREE.CapsuleGeometry(0.072,0.24,4,10),pants,0,-0.16,0,knee);
+    part(new THREE.BoxGeometry(0.1,0.055,0.19),shoe,0,-0.315,0.035,knee);
+    part(new THREE.BoxGeometry(0.095,0.02,0.185),sole,0,-0.345,0.035,knee);
+    legs.push({hip,side});
+    knees.push(knee);
+  }
+  avatar.userData.limbs={bob,arms,legs,knees,armBase:0.06};
+  avatar.userData.walkPhase=0;
   avatar.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}});
   // A pedestrian needs a small footprint so doorways stay walkable.
   avatar.userData.collisionHalfWidth=0.34;
@@ -7136,6 +7198,26 @@ function createCityAvatar() {
   // has to be scaled down or it looks car-sized next to traffic.
   avatar.scale.setScalar(0.33);
   scene.add(avatar);return avatar;
+}
+// Walk cycle: opposite arm and leg, knees that bend on the back swing, and a
+// small body rise at every step. `speed` is in city units per second.
+function animateCityAvatar(avatar, speed, dt) {
+  const limbs = avatar?.userData?.limbs;
+  if (!limbs) return;
+  const walking = speed > 0.2;
+  const phase = (avatar.userData.walkPhase = (avatar.userData.walkPhase || 0) + (walking ? dt * (5.2 + speed * 0.35) : 0));
+  const swing = walking ? Math.sin(phase) : 0;
+  for (const arm of limbs.arms) {
+    arm.shoulder.rotation.x = limbs.armBase + arm.side * swing * 0.55;
+    arm.shoulder.rotation.z = arm.side * 0.07;
+    arm.elbow.rotation.x = -0.14 - Math.max(0, arm.side * swing) * 0.45;
+  }
+  limbs.legs.forEach((leg, index) => {
+    leg.hip.rotation.x = -leg.side * swing * 0.7;
+    limbs.knees[index].rotation.x = Math.max(0, leg.side * swing) * 0.8;
+  });
+  limbs.bob.position.y = walking ? Math.abs(Math.sin(phase)) * 0.045 : 0;
+  limbs.bob.rotation.z = walking ? Math.sin(phase) * 0.018 : 0;
 }
 function exitCityVehicle() {
   if(cityOnFoot||!player)return;
@@ -7232,6 +7314,7 @@ function updateCityOnFoot(dt) {
   cityFootFallSpeed=0;
   cityAvatar.position.y=footGroundY===null?cityAvatar.position.y:footGroundY;
   cityAvatar.rotation.y=cityFootHeading;
+  animateCityAvatar(cityAvatar, Math.hypot(cityAvatar.position.x-oldAvatarPosition.x, cityAvatar.position.z-oldAvatarPosition.z) / Math.max(dt, 1e-4), dt);
   player.position.copy(cityAvatar.position);
   for(const bot of cityTraffic) {
     advanceCityRoadVehicle(bot,cityAiSpeed(bot,bot.targetSpeed,dt,true),dt);
@@ -9463,8 +9546,10 @@ function buildAirportFuelFarm(mats, detail, solids, x, z) {
   pump.position.set(x + 8, 0.9, z + 13);
   detail.add(pump);
 }
-// A parked airliner gives the apron scale. All one merged vertex-coloured mesh,
-// like the distant traffic proxies, so it costs a single draw call.
+const parkedAirlinerRigs = [];
+// A parked airliner gives the apron scale. The stand-in is one merged
+// vertex-coloured mesh, like the distant traffic proxies, so it costs a single
+// draw call until the supplied model replaces it.
 function createStaticAirliner(paint = 0xeef2f4) {
   const white = new THREE.Color(paint);
   const glass = new THREE.Color(0x1b2830);
@@ -9550,16 +9635,40 @@ function createStaticAirliner(paint = 0xeef2f4) {
   const mesh = new THREE.Mesh(merged || new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.46, metalness: 0.28, side: THREE.DoubleSide
   }));
-  mesh.name = 'parked_airliner';
+  mesh.name = 'parked_airliner_standin';
   mesh.rotation.y = Math.PI;
+  const rig = new THREE.Group();
+  rig.name = 'parked_airliner';
+  rig.userData.standIn = mesh;
+  rig.add(mesh);
   // Contact shadow: with shadows off on medium quality this is what keeps the
   // airliner sitting on the apron instead of floating over it.
   const shadow = new THREE.Mesh(new THREE.PlaneGeometry(30, 38), vehicleShadowMaterial);
   shadow.rotation.x = -Math.PI / 2;
   shadow.position.y = 0.22;
   shadow.renderOrder = 1;
-  mesh.add(shadow);
-  return mesh;
+  rig.add(shadow);
+  parkedAirlinerRigs.push(rig);
+  mountSuppliedParkedAirliner(rig);
+  return rig;
+}
+// The supplied airliner is a twenty thousand triangle model with baked textures,
+// so the three aircraft on the aprons are real models instead of a stack of
+// cylinders. It arrives with the model pack, which can land after the city is
+// built, so every apron rig keeps its stand-in until the swap happens.
+function mountSuppliedParkedAirliner(rig) {
+  if (!rig || rig.userData.suppliedModel || !modelPack.airliner || !rig.userData.standIn) return null;
+  const bounds = new THREE.Box3().setFromObject(rig.userData.standIn);
+  const model = fitSuppliedModel(modelPack.airliner, bounds, 'z');
+  if (!model) return null;
+  // The model file points its nose the other way down the fuselage axis.
+  model.rotation.y += Math.PI;
+  model.name = 'supplied_parked_airliner';
+  rig.userData.standIn.visible = false;
+  rig.add(model);
+  rig.userData.suppliedModel = model;
+  console.info('Parked airliner supplied by the model pack:', modelPack.files.airliner);
+  return model;
 }
 function buildCityInternationalAirport(spec, index) {
   const topY = CITY_SEA_LEVEL + 2.6;
@@ -14275,6 +14384,16 @@ window.__cityModelPack = () => {
     plane: cityPlaneRig?.userData.suppliedModel ? describe(cityPlaneRig.userData.suppliedModel) : null,
     standIn: cityPlaneRig ? describe(cityPlaneRig) : null,
     airportsWithModel: cityIntlAirports.filter((airport) => airport.suppliedModel).length,
+    parkedAirliners: parkedAirlinerRigs.map((rig) => {
+      const world = rig.getWorldPosition(new THREE.Vector3());
+      const box = new THREE.Box3().setFromObject(rig);
+      return {
+        supplied: !!rig.userData.suppliedModel,
+        world: [+world.x.toFixed(1), +world.y.toFixed(1), +world.z.toFixed(1)],
+        min: box.min.toArray().map((value) => +value.toFixed(1)),
+        max: box.max.toArray().map((value) => +value.toFixed(1))
+      };
+    }),
     airport: (() => {
       const first = cityIntlAirports.find((airport) => airport.suppliedModel);
       if (!first) return null;
