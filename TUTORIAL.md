@@ -53,9 +53,19 @@ The touchdown is graded in feet per minute of sink:
 One bounce is allowed. A large sideways slide on touchdown scrapes a wingtip.
 Press F to reset to the runway and try again.
 
-A crash no longer snaps you back to the runway at once. The aircraft stops where
-it hit and your pilot is thrown clear and tumbles on the ground. When the body
-comes to rest, the flight restarts on the runway.
+A crash never sends you back to the runway by itself. The aircraft stops where
+it hit, your pilot is thrown clear and the ragdoll tumbles and settles on the
+ground. You stay at the wreck, and only **F** puts the aircraft back on the
+runway.
+
+## Water
+
+There is no wall at the waterline. If you land short, run off the end of a strip
+or fly too low over the sea, you go straight into the water. A gentle arrival is
+a splashdown: the aircraft floats, the speed bleeds off fast, and Space brakes.
+A floatplane can taxi out and take off again. A fast, banked or nose-down
+arrival is a ditching, and the pilot is thrown clear. Press **F** to reset on the
+runway.
 
 ## Online rooms
 

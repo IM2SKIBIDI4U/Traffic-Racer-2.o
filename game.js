@@ -364,6 +364,8 @@ let planeRoll = 0;
 let planeAltitude = 0;
 let planeVerticalSpeed = 0;
 let planeGrounded = true;
+let planeOnWater = false;  // the wheels or the hull are on the sea, not a strip
+let flightWrecked = false; // the aircraft is a wreck: it only moves on F
 // --- flight simulator state --------------------------------------------------
 // The aircraft flies on a real wing instead of a speed slider. Lift and drag
 // come from the angle of attack, a piston prop makes roughly constant power so
@@ -4614,6 +4616,15 @@ function cityWaterHeightAt(x,z) {
 function cityIsWaterAt(x,z,groundY) {
   const waterY=cityWaterHeightAt(x,z);
   return waterY!==null&&(groundY===null||groundY<=waterY+0.25);
+}
+// Runway thresholds overhang the coast, and a landing surface counts as land
+// under the strip. For the aircraft that overhang must not read as a wall: past
+// the last metre of pavement the sea is right there. Open sea therefore reports
+// its level even where a strip masks the water below it.
+function cityFlightWaterY(x, z) {
+  const level = cityWaterHeightAt(x, z);
+  if (level !== null) return level;
+  return cityIsOpenSea(x, z) ? CITY_SEA_LEVEL : null;
 }
 function cityGroundHeightAt(x, z) {
   // Ground geometry never moves, so sample it once per quarter unit.
@@ -10820,6 +10831,8 @@ function resetAircraftToRunway(spawnOverride = null) {
   flightElevator = 0;
   planeFlaps = 0;
   planeGearDown = true;
+  planeOnWater = false;
+  flightWrecked = false;
   planeTrim = 0;
   planeLoadG = 1;
   planeStalled = false;
@@ -10863,7 +10876,9 @@ function startFlightCrashRagdoll(reason) {
   // A fast arrival throws the body further than a slow one, but never so far
   // that the camera loses it.
   const launch = THREE.MathUtils.clamp(Math.abs(planeSpeedMps) * 0.32, 4, 12);
-  const floorY = citySafeGroundY(rig.position.x, rig.position.z);
+  // A crash over open sea has no ground mesh under it, so the floor is the
+  // waterline: the pilot floats on the surface instead of sinking under it.
+  const floorY = Math.max(citySafeGroundY(rig.position.x, rig.position.z), CITY_SEA_LEVEL + 1.05);
   body.position.set(
     rig.position.x + forwardX * 1.5,
     Math.max(floorY + 1.4, rig.position.y + 0.4),
@@ -10912,7 +10927,7 @@ function updateFlightCrashRagdoll(dt) {
   if (!state) return;
   state.elapsed += dt;
   const body = state.body;
-  const restY = citySafeGroundY(body.position.x, body.position.z);
+  const restY = Math.max(citySafeGroundY(body.position.x, body.position.z), CITY_SEA_LEVEL + 1.05);
   if (!state.grounded) {
     state.velocity.y -= CRASH_GRAVITY * dt;
     body.position.addScaledVector(state.velocity, dt);
@@ -10956,23 +10971,32 @@ function updateFlightCrashRagdoll(dt) {
   camera.up.set(0, 1, 0);
   camera.lookAt(focusX, focusY, focusZ);
   updateMultiplayer(dt);
+  // The pilot stays at the crash site. Only the F key puts the aircraft back on
+  // the runway, so a wreck is never undone without the player asking for it.
+  if (state.settled) {
+    state.hintTimer = (state.hintTimer || 0) - dt;
+    if (state.hintTimer <= 0) {
+      state.hintTimer = 5;
+      showCityHint('CRASH · ' + state.reason + ' · PRESS F TO RESET ON THE RUNWAY', 3600);
+    }
+    return;
+  }
   if (state.restTime > 0.85 || state.elapsed > 4.2) finishFlightCrashRagdoll();
 }
 
 function finishFlightCrashRagdoll() {
   const state = flightCrashRagdoll;
   if (!state) return;
-  const reason = state.reason;
-  clearFlightCrashRagdoll();
-  resetAircraftToRunway();
+  // Keep the body and the wreck where they are. The flight does not restart by
+  // itself: F is the only way back to the runway.
+  state.settled = true;
+  state.hintTimer = 0;
+  flightWrecked = true;
   if (tutorialActive) {
-    setTutorialStep(0);
-    showCityHint('CRASH · ' + reason + ' · TRAINING RESTARTED ON THE RUNWAY', 3800);
+    showCityHint('CRASH · ' + state.reason + ' · PRESS F TO RESTART TRAINING', 4800);
     return;
   }
-  // The contract survives a crash: the destination is still the destination,
-  // and the flight restarts from the city runway.
-  showCityHint('CRASH · ' + reason + ' · BACK TO THE RUNWAY', 3800);
+  showCityHint('CRASH · ' + state.reason + ' · PRESS F TO RESET ON THE RUNWAY', 4800);
 }
 
 function crashCityAircraft(reason) {
@@ -12426,11 +12450,16 @@ function updateCityAircraft(dt, stats) {
     // the wheels back, so a takeoff off the strip takes a longer run.
     const wheelBrake = keys.drift ? 1 : 0;
     const onPavement = Boolean(cityLandingSiteAt(rig.position.x, rig.position.z));
-    const rolling = onPavement ? 0.018 : 0.075;
+    // Water holds the hull: a splashdown stops fast instead of rolling on.
+    const rolling = planeOnWater ? 0.16 : onPavement ? 0.018 : 0.075;
     const aeroDrag = 0.5 * rho * planeTas * planeTas * FLIGHT.wingArea *
       (FLIGHT.cd0 + (planeGearDown ? FLIGHT.gearCd : 0) + FLIGHT.flapCd * planeFlaps);
     // Brakes add a fixed deceleration on top of rolling and aerodynamic drag.
-    const decel = rolling * 9.81 + aeroDrag / FLIGHT.mass + wheelBrake * 5.2;
+    // Hydro drag rises with the square of the speed, so a fast splashdown is
+    // stopped in a couple of seconds while a floatplane can still taxi out and
+    // take off again.
+    const decel = rolling * 9.81 + aeroDrag / FLIGHT.mass + wheelBrake * 5.2 +
+      (planeOnWater ? Math.min(9, 0.02 * planeTas * planeTas) : 0);
     // Held brakes on a stopped aircraft hold it still; they do not taxi.
     const holding = wheelBrake && Math.abs(planeTas) < 0.4 && thrust + reverseThrust < FLIGHT.mass * 1.2;
     const resistance = Math.abs(planeTas) > 0.2 && !holding ? decel * Math.sign(planeTas) : 0;
@@ -12475,8 +12504,14 @@ function updateCityAircraft(dt, stats) {
     planeLoadG = 1;
     planeStalled = false;
     planeOverspeed = false;
-    const groundY = cityGroundHeightAt(rig.position.x, rig.position.z) ?? citySafeGroundY(rig.position.x, rig.position.z);
-    planeAltitude = groundY + 0.2;
+    const dryGroundY = cityGroundHeightAt(rig.position.x, rig.position.z);
+    const waterYNow = cityFlightWaterY(rig.position.x, rig.position.z);
+    // Water is a surface the aircraft can roll onto, not a wall.
+    const afloat = waterYNow !== null && (dryGroundY === null || waterYNow > dryGroundY + 0.4);
+    if (afloat) planeOnWater = true;
+    else if (dryGroundY !== null) planeOnWater = false;
+    const groundY = dryGroundY ?? citySafeGroundY(rig.position.x, rig.position.z);
+    planeAltitude = (planeOnWater && waterYNow !== null ? waterYNow : groundY) + 0.2;
     // A crosswind pushes the rolling aircraft toward the downwind edge. The
     // pilot corrects with rudder, so only part of the wind shows as track error
     // and the nose weathervanes a little into it.
@@ -12493,18 +12528,36 @@ function updateCityAircraft(dt, stats) {
     const nextX = rig.position.x + Math.sin(planeHeading) * planeTas * dt + driftX;
     const nextZ = rig.position.z + Math.cos(planeHeading) * planeTas * dt + driftZ;
     const path = cityGroundPathStatus(rig.position.x, rig.position.z, nextX, nextZ, groundY, 1.1);
-    const blocked = !path.supported || cityBuildingBlocksPath({ x: rig.position.x, z: rig.position.z }, { x: nextX, z: nextZ }, groundY, rig);
+    // The sea is not a barrier: running off the end of a strip puts the wheels
+    // straight into the water. A cliff, a building or a hole in the map still
+    // stops the aircraft.
+    const intoWater = !path.supported && (path.water || cityIsOpenSea(nextX, nextZ));
+    const blocked = (!path.supported && !intoWater) || cityBuildingBlocksPath({ x: rig.position.x, z: rig.position.z }, { x: nextX, z: nextZ }, groundY, rig);
     if (blocked) {
       const impact = planeTas;
       planeTas *= 0.12;
       if (impact > 3) {
         cameraShake = Math.max(cameraShake, 0.3);
-        showCityHint(path.water ? 'RUNWAY END · WATER AHEAD' : 'STOP · PATH BLOCKED', 1800);
+        showCityHint('STOP · PATH BLOCKED', 1800);
       }
     } else {
       rig.position.x = nextX;
       rig.position.z = nextZ;
-      planeAltitude = (path.groundY ?? groundY) + 0.2;
+      const nextDry = cityGroundHeightAt(nextX, nextZ);
+      const nextWater = cityFlightWaterY(nextX, nextZ);
+      const nextAfloat = nextWater !== null && (nextDry === null || nextWater > nextDry + 0.4);
+      if (nextAfloat) {
+        if (!planeOnWater) {
+          planeOnWater = true;
+          cameraShake = Math.max(cameraShake, 0.2);
+          playTone(170, 0.28, 'sine', 0.055);
+          showCityHint('SPLASH · WATER · SPACE TO BRAKE · F TO RESET ON THE RUNWAY', 4600);
+        }
+        planeAltitude = nextWater + 0.2;
+      } else {
+        planeOnWater = false;
+        planeAltitude = (nextDry ?? path.groundY ?? groundY) + 0.2;
+      }
     }
     planeSpeedMps = planeTas;
     // Liftoff is the wing's decision: once lift equals weight the wheels leave.
@@ -12512,6 +12565,7 @@ function updateCityAircraft(dt, stats) {
     const liftGround = 0.5 * rho * planeTas * planeTas * FLIGHT.wingArea * clGround;
     if (planeTas >= FLIGHT.rotateSpeed && planePitch > 0.04 && liftGround >= weight) {
       planeGrounded = false;
+      planeOnWater = false;
       // Lift clear of the runway before touchdown detection arms again, or the
       // first frames of climb read as a landing and the aircraft porpoises.
       flightAirborneGrace = 1.4;
@@ -12724,7 +12778,7 @@ function updateCityAircraft(dt, stats) {
       return;
     }
     const groundY = cityGroundHeightAt(rig.position.x, rig.position.z);
-    const waterY = cityWaterHeightAt(rig.position.x, rig.position.z);
+    const waterY = cityFlightWaterY(rig.position.x, rig.position.z);
     // Water has to be checked on its own: citySafeGroundY() reports a height
     // *above* the water, so the old comparison found dry "ground" in the middle
     // of the sea and landed the aircraft there instead of ditching it.
@@ -12732,7 +12786,29 @@ function updateCityAircraft(dt, stats) {
     const landingY = overWater ? waterY : (groundY ?? citySafeGroundY(rig.position.x, rig.position.z));
     if (flightAirborneGrace <= 0 && planeAltitude <= landingY + 0.3) {
       const sink = Math.max(0, -(planeVerticalSpeed + wind.y));
-      if (overWater) { crashCityAircraft('DITCHED IN THE WATER'); return; }
+      if (overWater) {
+        // No invisible wall at the waterline: the aircraft goes into the sea.
+        // A gentle arrival is a splashdown the pilot can brake from; a fast,
+        // banked or nose-down one is a ditching.
+        const ditch = sink > (pilotAssist ? 6.0 : 4.2) || Math.abs(planeRoll) > 0.55 || planePitch < -0.10;
+        if (ditch) { crashCityAircraft('DITCHED IN THE WATER'); return; }
+        planeAltitude = landingY + 0.2;
+        planeGrounded = true;
+        planeOnWater = true;
+        planePitch = 0;
+        planeRoll = 0;
+        planeBeta = 0;
+        planeGamma = 0;
+        planeAlpha = 0;
+        planeVerticalSpeed = 0;
+        flightBounces = 0;
+        planeTas = Math.max(0, planeVelX * Math.sin(planeHeading) + planeVelZ * Math.cos(planeHeading));
+        planeSpeedMps = planeTas;
+        cameraShake = Math.max(cameraShake, 0.25);
+        playTone(160, 0.3, 'sine', 0.06);
+        showCityHint('SPLASHDOWN · WATER · ' + Math.round(planeSpeedMps * 1.944) + ' KT · SPACE TO BRAKE · F TO RESET ON THE RUNWAY', 4800);
+        return;
+      }
       // Level flight into an island cliff leaves the aircraft below the plateau
       // it just found; snapping up was a free landing on rock.
       if (planeAltitude < landingY - 0.8) { crashCityAircraft('TERRAIN IMPACT'); return; }
@@ -13590,6 +13666,8 @@ window.__cityFlight = () => ({
   windKt: +(Math.hypot(planeWind.x, planeWind.z) * 1.944).toFixed(1),
   stallKt: +(flightStallSpeed() * 1.944).toFixed(1),
   grounded: planeGrounded,
+  onWater: planeOnWater,
+  wrecked: flightWrecked,
   altitudeFt: Math.round(Math.max(0, planeAltitude - CITY_SEA_LEVEL) * 3.28084),
   aglFt: Math.round(Math.max(0, planeAltitude - (cityGroundHeightAt(cityPlaneRig?.position.x ?? 0, cityPlaneRig?.position.z ?? 0) ?? CITY_SEA_LEVEL)) * 3.28084),
   wind: flightWindLabel()
@@ -13652,6 +13730,8 @@ window.__openSkyNet = () => ({
 window.__crashTest = (reason) => { crashCityAircraft(reason || 'TEST CRASH'); return true; };
 window.__crashRagdoll = () => ({
   active: Boolean(flightCrashRagdoll),
+  wrecked: flightWrecked,
+  settled: flightCrashRagdoll ? Boolean(flightCrashRagdoll.settled) : null,
   grounded: flightCrashRagdoll ? flightCrashRagdoll.grounded : null,
   elapsed: flightCrashRagdoll ? +flightCrashRagdoll.elapsed.toFixed(2) : null,
   body: flightCrashRagdoll ? {
