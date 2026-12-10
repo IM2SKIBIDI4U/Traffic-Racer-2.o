@@ -6495,7 +6495,10 @@ function updateOpenCity(dt,stats) {
   updateCityVegetation(dt);
   updateCityRenderTiles(dt);
   updateCityPhoneSystems(dt);
-  if(cityOnFoot){updateCityOnFoot(dt);return;}
+  // Keep the room alive while walking: the parked aircraft is still published,
+  // so the other pilots keep seeing it where you left it.
+  if(cityOnFoot){updateCityOnFoot(dt);updateAircraftWalkPrompt(dt);updateMultiplayer(dt);return;}
+  if(passengerPeerId){updatePassengerFlight(dt,stats);return;}
   if(cityPilotedKind==='boat'){updateCityBoat(dt,stats);return;}
   if(cityPilotedKind==='plane'){updateCityAircraft(dt,stats);return;}
   if(!takedownHud) {
@@ -6896,6 +6899,11 @@ if (key === 'e' && running && cityWorldReady && !flightModeActive && !event.repe
   if (cityOnFoot) {
     if (!tryEnterNearbyCityCar() && !toggleNearbyDoor() && !startCityRobbery()) showCityHint('PRESS E AT A DOOR, INSIDE A SHOP, OR BESIDE A CAR');
   } else startDragRace();
+}
+// In the air world E is the way in and out of an aircraft: step out on the
+// apron, board your own aircraft again, or ride along with another pilot.
+if (key === 'e' && running && cityWorldReady && flightModeActive && !event.repeat) {
+  handleAircraftOnFootKey();
 }
 }, { passive: false });
 window.addEventListener('keyup', (event) => {
@@ -8240,6 +8248,124 @@ function makeCoastBand(coastAt, innerScale, outerScale, bandMaterial) {
   geometry.computeVertexNormals();
   return new THREE.Mesh(geometry, bandMaterial);
 }
+// Every strip is a small airport, not a bare runway: an apron with stands, a
+// terminal hall, a control tower, hangars, a fuel farm, parked aircraft and a
+// boundary fence. The apron and taxiway sit off the runway edge, so the landing
+// corridor stays clear.
+function buildIslandAirport(spec, group, palette, stripWidth, apronX) {
+  const { concrete, wall, roof, dark, glass, accent, strip } = palette;
+  const padTop = CITY_ISLAND_DECK * 0.8;
+  const padWidth = THREE.MathUtils.clamp(Math.abs(apronX) * 2 - stripWidth - 12, 30, 56);
+  const padDepth = THREE.MathUtils.clamp(spec.strip * 0.32, 42, 60);
+  const padX = -(stripWidth / 2 + 8 + padWidth / 2);
+  const node = new THREE.Group();
+  node.name = 'island_airport';
+  group.add(node);
+  const slab = (width, depth, x, z, slabMaterial = concrete) => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(width, CITY_ISLAND_DECK * 0.6, depth), slabMaterial);
+    mesh.position.set(x, CITY_ISLAND_DECK * 0.3, z);
+    mesh.userData.cityGroundSurface = true;
+    node.add(mesh);
+    return mesh;
+  };
+  // Apron with two stands, and a taxiway that joins it to the runway edge.
+  slab(padWidth, padDepth, padX, 0);
+  const runwayEdge = -stripWidth / 2;
+  const taxiStart = padX + padWidth / 2;
+  const taxiWidth = Math.max(2, runwayEdge - taxiStart + 2);
+  slab(taxiWidth, 12, taxiStart + taxiWidth / 2 - 1, 0, dark);
+  slab(padWidth * 0.9, 0.4, padX, -padDepth / 2 + 2, strip);
+  // Stand markings.
+  const lineMaterial = new THREE.MeshBasicMaterial({ color: 0xe6c34a, toneMapped: false });
+  for (const standZ of [-padDepth * 0.22, padDepth * 0.22]) {
+    const line = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.55, 0.05, 0.4), lineMaterial);
+    line.position.set(padX + 2, padTop + 0.03, standZ);
+    node.add(line);
+  }
+  // Terminal hall: a glazed front with a roof overhang and a sign band.
+  const terminalX = padX - padWidth * 0.16;
+  const hall = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.5, 5.6, 11), wall);
+  hall.name = 'island_terminal';
+  hall.position.set(terminalX, padTop + 2.8, padDepth * 0.36);
+  node.add(hall);
+  const glazing = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.5 + 0.2, 2.4, 11.4), glass);
+  glazing.position.set(terminalX, padTop + 2.7, padDepth * 0.36 + 0.2);
+  node.add(glazing);
+  const hallRoof = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.56, 0.5, 12.6), dark);
+  hallRoof.position.set(terminalX, padTop + 5.9, padDepth * 0.33);
+  node.add(hallRoof);
+  addCityColliderMesh(hall, 0.06);
+  // Control tower: a narrow shaft with a glazed cab on top.
+  const towerX = padX + padWidth * 0.34;
+  const towerZ = -padDepth * 0.34;
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 2.1, 15, 10), wall);
+  shaft.position.set(towerX, padTop + 7.5, towerZ);
+  node.add(shaft);
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(6.4, 3.2, 6.4), glass);
+  cab.position.set(towerX, padTop + 16.6, towerZ);
+  node.add(cab);
+  const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.5, 7.2), roof);
+  cabRoof.position.set(towerX, padTop + 18.4, towerZ);
+  node.add(cabRoof);
+  addCityColliderMesh(shaft, 0.06);
+  addCityColliderMesh(cabRoof, 0.06);
+  // Two hangars with a ridge roof and a dark door.
+  for (const [hangarZ, colour] of [[-padDepth * 0.30, wall], [padDepth * 0.06, accent]]) {
+    const body = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.46, 7.2, 15), colour);
+    body.name = 'island_hangar';
+    body.position.set(padX - padWidth * 0.26, padTop + 3.6, hangarZ);
+    node.add(body);
+    const ridge = new THREE.Mesh(new THREE.BoxGeometry(padWidth * 0.5, 0.5, 16), dark);
+    ridge.position.set(body.position.x, padTop + 7.3, hangarZ);
+    node.add(ridge);
+    const door = new THREE.Mesh(new THREE.BoxGeometry(0.3, 5.4, 10), dark);
+    door.position.set(body.position.x + padWidth * 0.23, padTop + 2.7, hangarZ);
+    node.add(door);
+    addCityColliderMesh(body, 0.06);
+  }
+  // Fuel farm: two tanks and a pump house on the far side of the apron.
+  const farmX = padX - padWidth * 0.34;
+  const farmZ = -padDepth * 0.44;
+  for (const offset of [-3.4, 3.4]) {
+    const tank = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 5.4, 12), roof);
+    tank.position.set(farmX + offset, padTop + 2.7, farmZ);
+    node.add(tank);
+    addCityColliderMesh(tank, 0.05);
+  }
+  const pump = new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.6, 3.6), wall);
+  pump.position.set(farmX, padTop + 1.3, farmZ - 4.6);
+  node.add(pump);
+  addCityColliderMesh(pump, 0.05);
+  // Two parked aircraft make the apron read as a working airfield.
+  for (const [standZ, localHeading] of [[-padDepth * 0.22, 0.5], [padDepth * 0.22, -0.4]]) {
+    const parked = createAircraftModel({ color: 0xe8ecef, accent: 0x2f8f6b, jet: false });
+    parked.name = 'island_parked_aircraft';
+    parked.scale.setScalar(0.92);
+    parked.position.set(padX + padWidth * 0.06, padTop + 0.15, standZ);
+    parked.rotation.y = localHeading;
+    node.add(parked);
+  }
+  // Boundary fence along the far edge of the apron.
+  const fencePosts = [];
+  const fenceX = padX - padWidth / 2 - 1.6;
+  for (let z = -padDepth / 2 + 2; z <= padDepth / 2 - 2; z += 7) fencePosts.push([fenceX, padTop + 0.9, z]);
+  for (let x = fenceX; x <= padX + padWidth / 2; x += 7) fencePosts.push([x, padTop + 0.9, -padDepth / 2 - 1.2]);
+  if (fencePosts.length) {
+    const fence = new THREE.InstancedMesh(new THREE.BoxGeometry(0.16, 1.8, 0.16), dark, fencePosts.length);
+    const matrix = new THREE.Matrix4();
+    fencePosts.forEach((spot, i) => { matrix.makeTranslation(spot[0], spot[1], spot[2]); fence.setMatrixAt(i, matrix); });
+    fence.instanceMatrix.needsUpdate = true;
+    fence.name = 'island_airport_fence';
+    node.add(fence);
+  }
+  // A single bright stand lamp so the apron is readable at dusk.
+  const lampPost = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 9, 8), dark);
+  lampPost.position.set(padX + padWidth * 0.4, padTop + 4.5, padDepth * 0.4);
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.55, 8, 6), palette.edgeLight);
+  lamp.position.set(lampPost.position.x, padTop + 9.2, lampPost.position.z);
+  node.add(lampPost, lamp);
+  return node;
+}
 function buildCityIsland(spec, index) {
   const islandTop = spec.top ?? CITY_ISLAND_TOP;
   const topY = CITY_SEA_LEVEL + islandTop;
@@ -8321,6 +8447,7 @@ function buildCityIsland(spec, index) {
   sign.rotation.y = Math.PI / 2;
   group.add(sign);
   addCityColliderMesh(sign, 0.05);
+  buildIslandAirport(spec, group, palette, stripWidth, apronX);
   const lightCount = 2 * (Math.floor(spec.strip / 18) + 2);
   const edgeLights = new THREE.InstancedMesh(
     new THREE.SphereGeometry(0.2, 6, 5),
@@ -10715,6 +10842,140 @@ function updateMultiplayer(dt) {
   }
 }
 
+// --- walk around and ride along ----------------------------------------------
+// E gets you out of your aircraft on the ground. You then walk with WASD to
+// another pilot's parked aircraft and press E to ride in it. The passenger
+// camera follows that pilot's published position, so riding needs no extra
+// network message: you simply watch their stream. Their cockpit does not change.
+let passengerPeerId = null;
+let passengerPromptTimer = 0;
+const PASSENGER_BOARD_RANGE = 16;
+
+function passengerRig() {
+  return passengerPeerId ? multiplayerRigs.get(passengerPeerId) || null : null;
+}
+function passengerPeer() {
+  return passengerPeerId ? net.peers.get(passengerPeerId) || null : null;
+}
+function nearestParkedPeer(maxDistance = PASSENGER_BOARD_RANGE) {
+  if (!cityAvatar) return null;
+  let best = null;
+  for (const [id, rig] of multiplayerRigs) {
+    const peer = net.peers.get(id);
+    if (!peer || !peer.grounded) continue;
+    const distance = cityAvatar.position.distanceTo(rig.position);
+    if (distance > maxDistance) continue;
+    if (!best || distance < best.distance) best = { id, rig, peer, distance };
+  }
+  return best;
+}
+function exitAircraftOnFoot() {
+  if (passengerPeerId) return;
+  if (!planeGrounded) { showCityHint('LAND THE AIRCRAFT BEFORE YOU GET OUT'); return; }
+  const rig = cityPlaneRig;
+  const spot = rig ? nearestCityFootHold(rig.position.x, rig.position.z, 18) : null;
+  if (!spot) { showCityHint('NO ROOM TO STEP OUT HERE'); return; }
+  if (!cityAvatar) cityAvatar = createCityAvatar();
+  cityAvatar.position.set(spot.x, spot.y, spot.z);
+  cityFootHeading = planeHeading;
+  cityAvatar.rotation.y = cityFootHeading;
+  cityOnFoot = true;
+  cityPilotedKind = 'plane';
+  player.visible = false;
+  player.position.copy(cityAvatar.position);
+  flightThrottle = 0;
+  planeSpeedMps = 0;
+  planeTas = 0;
+  if (tutorialActive) endTutorial(null);
+  playTone(420, 0.1, 'square', 0.03);
+  showCityHint('ON FOOT \u00B7 WASD TO WALK \u00B7 E TO RIDE WITH ANOTHER PILOT', 4600);
+}
+function boardOwnAircraft() {
+  if (!cityPlaneRig) return;
+  if (cityAvatar) { scene.remove(cityAvatar); cityAvatar = null; }
+  cityOnFoot = false;
+  cityPilotedKind = 'plane';
+  player.visible = false;
+  planeHeading = cityPlaneRig.rotation.y;
+  player.position.copy(cityPlaneRig.position);
+  player.rotation.y = planeHeading;
+  showCityHint('BACK IN THE COCKPIT \u00B7 HOLD W AND ROTATE AT 52 KT', 3400);
+}
+function boardPassenger(entry) {
+  if (cityAvatar) { scene.remove(cityAvatar); cityAvatar = null; }
+  cityOnFoot = false;
+  passengerPeerId = entry.id;
+  flightThrottle = 0;
+  planeSpeedMps = 0;
+  planeTas = 0;
+  playTone(660, 0.12, 'sine', 0.04);
+  showCityHint('RIDING WITH ' + entry.peer.name + ' \u00B7 E TO GET OUT WHEN THEY LAND', 5200);
+}
+function leavePassenger() {
+  const peer = passengerPeer();
+  const rig = passengerRig();
+  if (!peer || !rig) { passengerPeerId = null; return; }
+  if (!peer.grounded || (peer.speed || 0) > 4) {
+    showCityHint('WAIT UNTIL ' + peer.name + ' IS STOPPED ON THE GROUND');
+    return;
+  }
+  const spot = nearestCityFootHold(rig.position.x, rig.position.z, 18);
+  if (!spot) { showCityHint('NO ROOM TO STEP OUT HERE'); return; }
+  passengerPeerId = null;
+  if (!cityAvatar) cityAvatar = createCityAvatar();
+  cityAvatar.position.set(spot.x, spot.y, spot.z);
+  cityFootHeading = peer.h;
+  cityAvatar.rotation.y = cityFootHeading;
+  cityOnFoot = true;
+  cityPilotedKind = 'plane';
+  player.visible = false;
+  player.position.copy(cityAvatar.position);
+  showCityHint('ON THE APRON \u00B7 WALK TO YOUR AIRCRAFT AND PRESS E', 4000);
+}
+function handleAircraftOnFootKey() {
+  if (passengerPeerId) { leavePassenger(); return; }
+  if (!cityOnFoot) { exitAircraftOnFoot(); return; }
+  const peerPlane = nearestParkedPeer();
+  if (peerPlane) { boardPassenger(peerPlane); return; }
+  if (cityPlaneRig && cityAvatar && cityAvatar.position.distanceTo(cityPlaneRig.position) < PASSENGER_BOARD_RANGE) {
+    boardOwnAircraft();
+    return;
+  }
+  showCityHint('NO AIRCRAFT CLOSE ENOUGH \u00B7 WALK TO A PARKED ONE');
+}
+function updatePassengerFlight(dt) {
+  const rig = passengerRig();
+  const peer = passengerPeer();
+  if (!rig || !peer) {
+    passengerPeerId = null;
+    showCityHint('THAT PILOT LEFT THE ROOM \u00B7 YOU ARE BACK IN YOUR OWN AIRCRAFT', 4200);
+    return;
+  }
+  const chaseX = rig.position.x - Math.sin(peer.h) * 36;
+  const chaseZ = rig.position.z - Math.cos(peer.h) * 36;
+  camera.position.lerp(new THREE.Vector3(chaseX, rig.position.y + 12, chaseZ), 1 - Math.exp(-4 * dt));
+  camera.lookAt(rig.position.x + Math.sin(peer.h) * 12, rig.position.y + 1.4, rig.position.z + Math.cos(peer.h) * 12);
+  // The instruments show the flight you are riding in, not your parked aircraft.
+  ensureFlightHud();
+  const groundY = cityAirport?.spawn.y ?? CITY_SEA_LEVEL;
+  setFlightHudText(flightHudFields.ias, Math.round(Math.abs(peer.speed || 0) * 1.94384));
+  setFlightHudText(flightHudFields.alt, Math.round(Math.max(0, peer.y - groundY) * 3.28084).toLocaleString());
+  setFlightHudText(flightHudFields.hdg, String(Math.round(((peer.h * 180 / Math.PI) + 360) % 360) % 360).padStart(3, '0'));
+  setFlightHudText(flightHudFields.status, (peer.grounded ? 'RIDING \u00B7 ' : 'RIDING WITH ') + peer.name);
+  updateMultiplayer(dt);
+}
+function updateAircraftWalkPrompt(dt) {
+  if (!flightModeActive || !cityOnFoot) return;
+  passengerPromptTimer -= dt;
+  if (passengerPromptTimer > 0) return;
+  passengerPromptTimer = 2.6;
+  const entry = nearestParkedPeer();
+  if (entry) { showCityHint('E \u00B7 RIDE WITH ' + entry.peer.name, 2200); return; }
+  if (cityPlaneRig && cityAvatar && cityAvatar.position.distanceTo(cityPlaneRig.position) < PASSENGER_BOARD_RANGE) {
+    showCityHint('E \u00B7 BACK INTO YOUR AIRCRAFT', 2200);
+  }
+}
+
 function enterFlightSim() {
   if (!cityWorldReady || !cityPlaneRig || !cityAirport) return false;
   ensureFlightHud();
@@ -10754,6 +11015,7 @@ function enterFlightSim() {
 }
 function leaveFlightSim() {
   flightModeActive = false;
+  passengerPeerId = null;
   if (tutorialActive || tutorialRequested) endTutorial(null);
   // Never leave the simplified skyline geometry in place for the street view.
   applyCityFlightLod(false);
@@ -12745,6 +13007,21 @@ window.__openSkyNet = () => ({
     x: Math.round(peer.x), y: Math.round(peer.y), z: Math.round(peer.z)
   })),
   rigs: multiplayerRigs.size
+});
+// Walk-around and ride-along state: who is beside you and who you are riding in.
+window.__cityPax = () => ({
+  riding: passengerPeerId,
+  onFoot: cityOnFoot,
+  avatar: cityAvatar ? { x: +cityAvatar.position.x.toFixed(1), z: +cityAvatar.position.z.toFixed(1) } : null,
+  ownPlane: cityPlaneRig ? { x: +cityPlaneRig.position.x.toFixed(1), z: +cityPlaneRig.position.z.toFixed(1) } : null,
+  boardable: (() => { const entry = nearestParkedPeer(); return entry ? { id: entry.id, name: entry.peer.name, distance: +entry.distance.toFixed(1) } : null; })(),
+  peers: [...net.peers.values()].map((peer) => ({
+    name: peer.name, grounded: peer.grounded, speed: +(peer.speed || 0).toFixed(1),
+    x: +peer.x.toFixed(1), y: +peer.y.toFixed(1), z: +peer.z.toFixed(1)
+  })),
+  rigs: [...multiplayerRigs.entries()].map(([id, rig]) => ({
+    id, x: +rig.position.x.toFixed(1), y: +rig.position.y.toFixed(1), z: +rig.position.z.toFixed(1)
+  }))
 });
 window.__cityPilot = () => ({
   rank: pilotRank(),

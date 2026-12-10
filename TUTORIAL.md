@@ -20,6 +20,7 @@ You can also read the steps here and fly them on your own from **Start flight**.
 | Space | Wheel brake (ground only) |
 | Shift | Boost |
 | R | Reverse thrust (ground only) |
+| E | Get out of the aircraft, board your own again, or ride with another pilot |
 | F | Reset the aircraft to the runway |
 | C | Camera |
 | M | Navigation chart |
@@ -60,6 +61,17 @@ name and a password, or join one. Only pilots who type the same name and
 password join the same room.
 
 Your callsign in the room is set in **Settings**.
+
+## Airports and walking
+
+Every island strip is a small airport: a runway, a taxiway and apron, a
+terminal hall, a control tower, hangars, a fuel farm, parked aircraft and a
+fence. The same is true of the city airport and the three international
+airports.
+
+On the ground, press E to step out of your aircraft. Walk with WASD. Walk to
+another pilot's aircraft in your online room and press E to ride in it. Press E
+again to step out, but only when that pilot is stopped on the ground.
 
 ## During a flight
 
