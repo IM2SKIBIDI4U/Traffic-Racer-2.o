@@ -22,11 +22,15 @@ const $ = (id) => document.getElementById(id);
 const VEHICLE_SIZE_SCALE = 0.3584;
 const VEHICLE_SPEED_SCALE = 0.4;
 const CITY_MAX_DRIVABLE_STEP = 0.65;
+// detail is the shared budget knob for the cheap extras: scene props, cloud
+// shape and light density. anisotropy is the sharpness of every tiled surface
+// texture. Both are near-free on the GPU, so medium can hold a lot of detail
+// without losing frames.
 const GRAPHICS_QUALITY_PRESETS = Object.freeze({
-  low:    {initialPixelRatio:0.62,minPixelRatio:0.5,maxPixelRatio:0.82,shadowMapSize:0,vegetationDistance:110,    fogScale:0.86,exposure:1.02},
-  medium: {initialPixelRatio:0.9,minPixelRatio:0.58,maxPixelRatio:1.05,shadowMapSize:1024,vegetationDistance:170,fogScale:1.02,exposure:1.06},
-  high:   {initialPixelRatio:1.2,minPixelRatio:0.66,maxPixelRatio:1.4,shadowMapSize:2048,vegetationDistance:235,fogScale:1.14,exposure:1.08},
-  max:    {initialPixelRatio:1.6,minPixelRatio:0.72,maxPixelRatio:1.8,shadowMapSize:2048,vegetationDistance:285,fogScale:1.26,exposure:1.1}
+  low:    {initialPixelRatio:0.62,minPixelRatio:0.5,maxPixelRatio:0.82,shadowMapSize:0,vegetationDistance:115,    fogScale:0.86,exposure:1.02,anisotropy:2,detail:0.4,shadowRadius:1},
+  medium: {initialPixelRatio:0.9,minPixelRatio:0.58,maxPixelRatio:1.1,shadowMapSize:1024,vegetationDistance:205,fogScale:1.02,exposure:1.06,anisotropy:8,detail:0.85,shadowRadius:2},
+  high:   {initialPixelRatio:1.2,minPixelRatio:0.66,maxPixelRatio:1.4,shadowMapSize:2048,vegetationDistance:265,fogScale:1.14,exposure:1.08,anisotropy:16,detail:1,shadowRadius:3},
+  max:    {initialPixelRatio:1.6,minPixelRatio:0.72,maxPixelRatio:1.8,shadowMapSize:2048,vegetationDistance:320,fogScale:1.26,exposure:1.1,anisotropy:16,detail:1.25,shadowRadius:4}
 });
 let graphicsQuality = 'medium';
 try {
@@ -2785,6 +2789,45 @@ $('road-mode-note').textContent = roadMode === 'one-way'
 : 'Two lanes each way with a double-yellow divider.';
 syncMultiplayerSettings();
 }
+// Texture sharpness, not more polygons: at a shallow camera angle a tiled road
+// or runway texture smears into mush without anisotropic filtering. Raising it
+// costs a few extra texture samples and nothing in geometry, which is exactly
+// the kind of detail medium quality can afford.
+let appliedSurfaceAnisotropy = -1;
+function applySurfaceAnisotropy(force = false) {
+  const target = Math.max(1, Math.min(GRAPHICS_QUALITY_PRESETS[graphicsQuality].anisotropy, renderer.capabilities.getMaxAnisotropy()));
+  if (!force && target === appliedSurfaceAnisotropy) return;
+  appliedSurfaceAnisotropy = target;
+  const seen = new Set();
+  const upgrade = (texture) => {
+    if (!texture || seen.has(texture)) return;
+    seen.add(texture);
+    if (texture.anisotropy === target) return;
+    texture.anisotropy = target;
+    // The sampler is baked at upload time, so ask for one fresh upload.
+    texture.needsUpdate = true;
+  };
+  for (const clone of tiledTextureClones) upgrade(clone);
+  for (const photo of SURFACE_PHOTOS) upgrade(photo.texture);
+  scene.traverse((object) => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (!material) continue;
+      for (const key of ['map','normalMap','roughnessMap','metalnessMap','aoMap','emissiveMap','alphaMap']) upgrade(material[key]);
+    }
+  });
+}
+window.__cityQuality = (value) => {
+  if (typeof value === 'string') applyGraphicsQuality(value);
+  return {
+    quality: graphicsQuality,
+    pixelRatio: +renderPixelRatio.toFixed(2),
+    anisotropy: appliedSurfaceAnisotropy,
+    calls: renderer.info.render.calls,
+    triangles: renderer.info.render.triangles
+  };
+};
 function applyGraphicsQuality(value=graphicsQuality) {
   if(!Object.prototype.hasOwnProperty.call(GRAPHICS_QUALITY_PRESETS,value))return;
   graphicsQuality=value;
@@ -2804,7 +2847,7 @@ function applyGraphicsQuality(value=graphicsQuality) {
     sun.shadow.camera.near=0.1;sun.shadow.camera.far=100;
     sun.shadow.bias=-0.00018;
     sun.shadow.normalBias=0.018;
-    sun.shadow.radius=2;
+    sun.shadow.radius=preset.shadowRadius;
     sun.shadow.camera.updateProjectionMatrix();
   }
   sun.shadow.map?.dispose();
@@ -2815,6 +2858,7 @@ function applyGraphicsQuality(value=graphicsQuality) {
   });
   renderer.toneMappingExposure=preset.exposure;
   cityVegetationCullTimer=0;
+  applySurfaceAnisotropy(true);
   syncSettings();
   resize();
 }
@@ -5169,9 +5213,13 @@ function createOpenCityWorld() {
           buildCityAirport();
           buildCityInternationalAirports();
           createCityClouds();
+          createCityBirds();
           createPapiUnit();
           updateCityWindsocks();
           createMapDoorwayBuildings();
+          // The city brings its own materials, so give them the detail setting
+          // once the world and its props exist.
+          applySurfaceAnisotropy(true);
         } catch (extrasError) {
           console.warn('Extra city vehicles or enterable buildings could not be placed:', extrasError);
         }
@@ -6912,7 +6960,9 @@ window.__cityFrames=(window.__cityFrames||0)+1;
 const now=performance.now();
 adaptRenderQuality(now);
 prepareCityFlightLod();
-update(Math.min(clock.getDelta(), 0.04));
+const frameDt = Math.min(clock.getDelta(), 0.04);
+update(frameDt);
+updateCityBirds(frameDt);
 updateShadowAnchor();
 // The dome is a camera-centred backdrop, not a world object.
  skyDome.position.copy(camera.position);
@@ -8198,18 +8248,29 @@ function createCityClouds() {
   const bounds = cityCloudBounds;
   const centreX = (bounds.minX + bounds.maxX) / 2;
   const centreZ = (bounds.minZ + bounds.maxZ) / 2;
+  const detail = GRAPHICS_QUALITY_PRESETS[graphicsQuality].detail;
   const anchors = cityIslands.map((island, index) => ({ x: island.x + (index % 2 ? 1 : -1) * (220 + random() * 220), z: island.z - 160 - random() * 260 }));
   anchors.push({ x: centreX - 260, z: centreZ - 240 });
   anchors.push({ x: centreX + 340, z: centreZ - 620 });
   anchors.push({ x: centreX - 620, z: centreZ - 980 });
   anchors.push({ x: centreX + 160, z: centreZ - 1280 });
+  // Extra banks fill the gaps at a wider angle without a single extra draw
+  // call per frame beyond their own merged mesh, and they only show when the
+  // pilot is inside 1.8 km of them.
+  if (detail >= 0.8) {
+    anchors.push({ x: centreX + 680, z: centreZ + 180 });
+    anchors.push({ x: centreX - 980, z: centreZ - 120 });
+  }
+  if (detail >= 1) {
+    anchors.push({ x: centreX + 1040, z: centreZ - 880 });
+  }
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const position = new THREE.Vector3();
   const scale = new THREE.Vector3();
   const white = new THREE.Color(0xffffff);
   for (const anchor of anchors) {
-    const puffs = 9 + Math.floor(random() * 5);
+    const puffs = Math.max(6, Math.round((8 + random() * 5) * (0.75 + detail * 0.4)));
     const spread = 48 + random() * 52;
     const height = 24 + random() * 16;
     const radius = 24 + random() * 16;
@@ -8296,6 +8357,75 @@ function updateCityClouds(dt) {
   }
   cityCloudHaze = THREE.MathUtils.damp(cityCloudHaze, target, 2.4, dt);
   if (hazeNode) hazeNode.style.opacity = (cityCloudHaze > 0.01 ? cityCloudHaze : 0).toFixed(3);
+}
+// --- gulls -------------------------------------------------------------------
+// Three flocks give the airfield, the marina and downtown some life. Each flock
+// is one merged mesh of flat-winged gulls, so the whole sky is three draw calls
+// and a few sin() calls per frame.
+let cityBirdGroup = null;
+let cityBirdTime = 0;
+const cityBirdFlocks = [];
+function makeGullGeometry(random) {
+  const span = 0.75 + random() * 0.35;
+  const positions = new Float32Array([
+    // Left wing, right wing, then the slim body.
+    0, 0, 0.20, -span, 0.06, -0.12, 0, 0, -0.08,
+    0, 0, 0.20, 0, 0, -0.08, span, 0.06, -0.12,
+    0, 0, 0.46, -0.11, 0, -0.28, 0.11, 0, -0.28
+  ]);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.computeVertexNormals();
+  return geometry;
+}
+function createCityBirds() {
+  if (cityBirdGroup || !cityMinimapMapBounds) return;
+  const bounds = cityMinimapMapBounds;
+  const detail = GRAPHICS_QUALITY_PRESETS[graphicsQuality].detail;
+  const material = new THREE.MeshStandardMaterial({ color: 0x3a434d, roughness: 0.95, metalness: 0, side: THREE.DoubleSide });
+  cityBirdGroup = new THREE.Group();
+  cityBirdGroup.name = 'city_gulls';
+  const centreX = (bounds.minX + bounds.maxX) / 2;
+  const centreZ = (bounds.minZ + bounds.maxZ) / 2;
+  const spots = [
+    { x: citySpawnPosition.x + 42, z: citySpawnPosition.z - 58, radius: 22, height: 34 }
+  ];
+  if (cityAirport) spots.push({ x: cityAirport.center.x - 40, z: cityAirport.center.z - 70, radius: 24, height: 38 });
+  spots.push({ x: centreX, z: centreZ, radius: 30, height: 42 });
+  let seed = 611;
+  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const birds = detail >= 1 ? 12 : detail >= 0.8 ? 10 : 6;
+  for (const [index, spot] of spots.entries()) {
+    const baseY = citySafeGroundY(spot.x, spot.z) + spot.height;
+    const parts = [];
+    for (let bird = 0; bird < birds; bird++) {
+      const angle = (bird / birds) * Math.PI * 2 + random() * 0.35;
+      const ring = spot.radius * (0.55 + random() * 0.65);
+      // Face along the circle, so the flock reads as birds riding a thermal.
+      const geometry = makeGullGeometry(random);
+      geometry.rotateY(-angle);
+      geometry.translate(Math.cos(angle) * ring, (random() - 0.5) * 5, Math.sin(angle) * ring);
+      parts.push(geometry);
+    }
+    const merged = mergeGeometries(parts, false);
+    for (const part of parts) part.dispose();
+    if (!merged) continue;
+    const mesh = new THREE.Mesh(merged, material);
+    mesh.name = 'gull_flock';
+    mesh.position.set(spot.x, baseY, spot.z);
+    cityBirdGroup.add(mesh);
+    cityBirdFlocks.push({ mesh, baseY, phase: index * 2.1, spin: 0.05 + random() * 0.035 });
+  }
+  cityRoot.add(cityBirdGroup);
+  console.info('Built the gull flocks:', cityBirdFlocks.length);
+}
+function updateCityBirds(dt) {
+  if (!cityBirdFlocks.length) return;
+  cityBirdTime += dt;
+  for (const flock of cityBirdFlocks) {
+    flock.mesh.rotation.y = flock.phase + cityBirdTime * flock.spin;
+    flock.mesh.position.y = flock.baseY + Math.sin(cityBirdTime * 0.3 + flock.phase) * 1.6;
+  }
 }
 // Precision approach path indicator: four lights beside the touchdown zone
 // that read white above the 3-degree path and red below it. Two white and two
@@ -9751,6 +9881,99 @@ function carveCityAirportDeck(decks) {
   if (removed) cityCollisionCount = cityWallCellGrid.size + cityWallBoxes.length;
   return removed;
 }
+// Ground equipment is what makes an apron read as a working airport instead of
+// a concrete car park. Every prop here shares one vertex-coloured batch, the
+// cones are a single instanced mesh, and the parked airliner reuses the island
+// gate model, so the whole stand costs four draw calls.
+function buildCityAirportApronDetail(group) {
+  // The city map carries its own grass over this corner of the field. A clean
+  // concrete face a few centimetres above it keeps the apron reading as
+  // pavement instead of a lawn with trolleys on it.
+  const apronFace = new THREE.Mesh(
+    new THREE.PlaneGeometry(69, 80),
+    new THREE.MeshStandardMaterial({ color: 0xb4b7b6, map: tiledTexture(concreteTexture, 16, 18), normalMap: tiledTexture(concreteNormalTexture, 16, 18), roughness: 0.9, metalness: 0.02 })
+  );
+  apronFace.name = 'airport_apron_face';
+  apronFace.rotation.x = -Math.PI / 2;
+  apronFace.position.set(-65.5, 0.06, 20);
+  apronFace.receiveShadow = true;
+  apronFace.userData.graphicsShadowReceiver = true;
+  group.add(apronFace);
+  const parts = [];
+  const add = (geometry, color, x = 0, y = 0, z = 0) => {
+    const part = geometry.index ? geometry.toNonIndexed() : geometry;
+    if (part !== geometry) geometry.dispose();
+    part.translate(x, y, z);
+    const count = part.getAttribute('position').count;
+    const tint = new THREE.Color(color);
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      colors[i * 3] = tint.r; colors[i * 3 + 1] = tint.g; colors[i * 3 + 2] = tint.b;
+    }
+    part.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    if (!part.getAttribute('normal')) part.computeVertexNormals();
+    for (const name of Object.keys(part.attributes)) {
+      if (name !== 'position' && name !== 'normal' && name !== 'color') part.deleteAttribute(name);
+    }
+    part.clearGroups();
+    parts.push(part);
+  };
+  const box = (width, height, depth, color, x, y, z) => add(new THREE.BoxGeometry(width, height, depth), color, x, y, z);
+  const wheel = (radius, color, x, y, z) => add(new THREE.CylinderGeometry(radius, radius, 0.3, 10).rotateZ(Math.PI / 2), color, x, y, z);
+  // Baggage carts lined up in front of the terminal glazing.
+  for (const cartZ of [7, 13, 32]) {
+    const cartX = -89;
+    box(4.2, 0.24, 2.1, 0xcfd4cf, cartX, 0.86, cartZ);
+    box(4.2, 0.1, 0.12, 0x8b9297, cartX, 1.55, cartZ - 1.0);
+    box(4.2, 0.1, 0.12, 0x8b9297, cartX, 1.55, cartZ + 1.0);
+    for (const side of [-1, 1]) {
+      box(0.12, 1.2, 0.12, 0x8b9297, cartX + 1.9 * side, 1.2, cartZ - 1.0);
+      box(0.12, 1.2, 0.12, 0x8b9297, cartX + 1.9 * side, 1.2, cartZ + 1.0);
+    }
+    for (const side of [-1.5, 1.5]) for (const across of [-0.95, 0.95]) wheel(0.3, 0x25282a, cartX + side, 0.3, cartZ + across);
+    box(2.2, 0.1, 0.1, 0x3f4549, cartX - 3.1, 0.72, cartZ);
+  }
+  // A tow tractor and a ground power unit beside the gate.
+  box(3.6, 0.9, 1.9, 0xcbb23b, -86, 0.75, 45);
+  box(1.9, 0.9, 1.8, 0x2f3a40, -86.4, 1.55, 45);
+  for (const side of [-1.2, 1.2]) for (const across of [-0.85, 0.85]) wheel(0.42, 0x22262a, -86 + side, 0.42, 45 + across);
+  box(2.6, 2.1, 2.2, 0xdad2b0, -81, 1.05, 52);
+  box(0.7, 0.35, 0.7, 0x3c4247, -81, 2.2, 52);
+  // Fuel drums, tool trolley and chocks by the hangar pad.
+  for (let drum = 0; drum < 6; drum++) {
+    add(new THREE.CylinderGeometry(0.55, 0.55, 1.45, 12), drum % 2 ? 0x376b8f : 0x3d7a4c, -88 + (drum % 3) * 1.4, 0.73, 68 + Math.floor(drum / 3) * 1.4);
+  }
+  box(1.8, 0.9, 0.9, 0xb1402c, -64, 0.45, 74);
+  box(0.9, 0.18, 0.5, 0x2b2f33, -70, 0.1, 76);
+  const props = new THREE.Mesh(mergeGeometries(parts, false), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.72, metalness: 0.12 }));
+  props.name = 'airport_apron_props';
+  for (const part of parts) part.dispose();
+  group.add(props);
+  // Traffic cones down the apron edge: one instanced mesh, a few triangles each.
+  const cones = new THREE.InstancedMesh(new THREE.ConeGeometry(0.24, 0.75, 8), material(0xf07a2a, 0.8, 0.02), 12);
+  cones.name = 'airport_apron_cones';
+  const matrix = new THREE.Matrix4();
+  let placed = 0;
+  for (let z = -14; z <= 56 && placed < 12; z += 7) {
+    matrix.makeTranslation(-32, 0.38, z);
+    cones.setMatrixAt(placed++, matrix);
+  }
+  cones.count = placed;
+  cones.instanceMatrix.needsUpdate = true;
+  group.add(cones);
+  // A parked airliner at the gate gives the apron its real scale.
+  const airliner = createStaticAirliner(0xf0f3f4);
+  airliner.position.set(-58, 0.02, 38);
+  // Nose towards the terminal, wings down the apron.
+  airliner.rotation.y = Math.PI / 2;
+  group.add(airliner);
+  // Only the fuselage blocks movement: the wings are visual so a taxiing
+  // aircraft does not stop in the open apron for no visible reason.
+  const airlinerCollider = new THREE.Mesh(new THREE.BoxGeometry(9, 8, 36));
+  airlinerCollider.position.set(-58, 4, 38);
+  airlinerCollider.rotation.y = -Math.PI / 2;
+  addCityColliderMesh(airlinerCollider);
+}
 function buildCityAirport() {
   if (cityAirport || !cityPlaneHome) return null;
   const start = cityPlaneHome;
@@ -9836,6 +10059,7 @@ function buildCityAirport() {
   buildAirportHangar(airportMats, group, solids, -76, 79, 40, 34, 12);
   buildAirportControlTower(airportMats, group, solids, -105.5, -29, 26, 2);
   buildAirportFuelFarm(airportMats, group, solids, -84, -44);
+  buildCityAirportApronDetail(group);
 
   const windsockPole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.14, 7, 8), trimMaterial);
   windsockPole.name = 'airport_windsock_pole';
@@ -9844,16 +10068,19 @@ function buildCityAirport() {
   makeWindsock(group, windsockPole.position.x, windsockPole.position.y + 3.35, windsockPole.position.z, material(0xf07a2a, 0.7, 0.05), heading);
   solids.push(windsockPole);
 
+  // Denser edge lights on the higher detail budgets: they are instanced, so the
+  // extra housings cost almost nothing.
+  const edgeSpacing = GRAPHICS_QUALITY_PRESETS[graphicsQuality].detail >= 0.8 ? 12 : 16;
   const edgeLights = new THREE.InstancedMesh(
     new THREE.SphereGeometry(0.22, 6, 5),
     new THREE.MeshBasicMaterial({ color: 0xfff1c4, toneMapped: false }),
-    36
+    56
   );
   edgeLights.name = 'airport_edge_lights';
   const matrix = new THREE.Matrix4();
   let lightCount = 0;
   for (const x of [-16.8, 16.8]) {
-    for (let z = 10; z <= 275; z += 16) {
+    for (let z = 10; z <= 275 && lightCount < 56; z += edgeSpacing) {
       matrix.makeTranslation(x, 0.3, z);
       edgeLights.setMatrixAt(lightCount++, matrix);
     }
