@@ -1286,10 +1286,67 @@ function groupChildBounds(group) {
   return bounds;
 }
 
+// A supplied plane file knows nothing about the game's axes: its wings may lie
+// across either axis and its nose may point either way. The tail carries the
+// tall fin, so the taller end of the long horizontal axis is the tail. Turn that
+// end to the back of the rig (-Z); the wings then sit across it (X) and the nose
+// points forward like the sculpted aircraft. This is read from the vertices, so
+// a new file in the model pack lines up without a table of corrections.
+function orientSuppliedAircraft(model) {
+  const points = [];
+  const vertex = new THREE.Vector3();
+  model.updateMatrixWorld(true);
+  model.traverse((node) => {
+    const position = node.isMesh && node.geometry ? node.geometry.attributes.position : null;
+    if (!position) return;
+    for (let i = 0; i < position.count; i += 1) {
+      vertex.fromBufferAttribute(position, i).applyMatrix4(node.matrixWorld);
+      points.push(vertex.x, vertex.y, vertex.z);
+    }
+  });
+  if (points.length < 9) return 0;
+  // The tallest point within 22% of the box at each end of one axis. A wing end
+  // has the same height on both sides, so only the fuselage axis is lopsided.
+  const endHeights = (axis) => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = axis; i < points.length; i += 3) {
+      if (points[i] < min) min = points[i];
+      if (points[i] > max) max = points[i];
+    }
+    const cut = (max - min) * 0.22;
+    let lowTop = -Infinity;
+    let highTop = -Infinity;
+    for (let i = 0; i < points.length; i += 3) {
+      const value = points[i + axis];
+      if (value <= min + cut) lowTop = Math.max(lowTop, points[i + 1]);
+      if (value >= max - cut) highTop = Math.max(highTop, points[i + 1]);
+    }
+    return { lowTop, highTop };
+  };
+  const acrossX = endHeights(0);
+  const alongZ = endHeights(2);
+  const asymX = Math.abs(acrossX.lowTop - acrossX.highTop);
+  const asymZ = Math.abs(alongZ.lowTop - alongZ.highTop);
+  let yaw = 0;
+  if (asymX > asymZ) {
+    // The fuselage runs across X, so a quarter turn puts the fin at the back.
+    yaw = acrossX.lowTop > acrossX.highTop ? -Math.PI / 2 : Math.PI / 2;
+  } else if (alongZ.highTop > alongZ.lowTop) {
+    yaw = Math.PI;
+  }
+  if (yaw) {
+    model.rotation.y += yaw;
+    model.updateMatrixWorld(true);
+  }
+  return yaw;
+}
+
 // A supplied GLB knows nothing about the game's metres or headings, so fit it
 // into the space its stand-in filled: longest horizontal axis down `axis`, never
 // wider than the stand-in's footprint, centred on it and resting on its ground.
-function fitSuppliedModel(source, bounds, axis, castShadow = true) {
+// With `faceForward` the nose is read from the shape instead of the axis rule.
+function fitSuppliedModel(source, bounds, axis, castShadow = true, faceForward = false) {
   if (!source || bounds.isEmpty()) return null;
   const model = source.clone(true);
   model.traverse((node) => {
@@ -1299,7 +1356,8 @@ function fitSuppliedModel(source, bounds, axis, castShadow = true) {
   });
   let size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
   if (!size.x || !size.z) return null;
-  if ((axis === 'x') !== (size.x >= size.z)) model.rotation.y = Math.PI / 2;
+  if (faceForward) orientSuppliedAircraft(model);
+  else if ((axis === 'x') !== (size.x >= size.z)) model.rotation.y = Math.PI / 2;
   let box = new THREE.Box3().setFromObject(model);
   size = box.getSize(new THREE.Vector3());
   const target = bounds.getSize(new THREE.Vector3());
@@ -1335,7 +1393,7 @@ function mountSuppliedAircraftModel(rig, planeId) {
   // of the newer fleet.
   const source = modelPack.aircraft[planeId];
   if (!source) return;
-  const model = fitSuppliedModel(source, groupChildBounds(rig), 'x');
+  const model = fitSuppliedModel(source, groupChildBounds(rig), 'x', true, true);
   if (!model) return;
   for (const child of rig.children) child.visible = false;
   model.name = 'supplied_aircraft';
@@ -11765,6 +11823,9 @@ function showServersPage() {
   updateServersStatus();
   showPage('servers-page');
   scanMultiplayerServers();
+  // Opening the room list is the player's own choice, so the room connects here
+  // and the status line is live. The page load itself opens no socket.
+  ensureMultiplayerConnection();
 }
 
 function updateMultiplayer(dt) {
@@ -14368,7 +14429,8 @@ window.__cityModelPack = () => {
     return {
       size: [+size.x.toFixed(2), +size.y.toFixed(2), +size.z.toFixed(2)],
       minY: +box.min.y.toFixed(2),
-      maxY: +box.max.y.toFixed(2)
+      maxY: +box.max.y.toFixed(2),
+      yaw: +object.rotation.y.toFixed(3)
     };
   };
   return {
