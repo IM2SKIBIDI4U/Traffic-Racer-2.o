@@ -4,7 +4,7 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
-import { net, netConnect, netDisconnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers, netProxyCheck } from './multiplayer.js?v=6';
+import { net, netConnect, netDisconnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers, netProxyCheck } from './multiplayer.js?v=8';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.

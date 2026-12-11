@@ -15,20 +15,19 @@
 //
 // A school, office or hotel proxy often allows only port 443 for sockets and
 // blocks every other host. The client module therefore ships in this folder, and
-// the game holds a socket to every broker at once. Each pilot sends and listens
-// on all of them, so a pilot whose proxy allows only 443 still meets a pilot on a
-// normal network: they both pass through a 443 broker.
-// The path starts with ./ or the proxy builds a wrong URL from it.
-const MQTT_SOURCES = ['./vendor/mqtt/mqtt.bundle.js'];
+// the game opens a 443 broker first. Two plain-host brokers follow only when that
+// broker stays silent, so a blocked port does not fill the console with failed
+// socket warnings.
+const MQTT_PATH = 'vendor/mqtt/mqtt.bundle.js';
 // A WSS URL must not carry a port, or a proxy that only allows 443 drops it.
-// The first two brokers listen on 443 through their WSS path. The other two are
-// plain-host backups for a network that blocks the first ones.
+// The first broker listens on 443. The other two are backups for a network that
+// blocks the first one; they use different ports, so they are opened last.
 const BROKERS = [
-  { url: 'wss://demo.tbmq.io/mqtt', options: { username: 'demo' } },
-  { url: 'wss://public.cloud.shiftr.io/mqtt', options: { username: 'public', password: 'public' } },
-  { url: 'wss://broker.emqx.io:8084/mqtt', options: {} },
-  { url: 'wss://broker.hivemq.com:8884/mqtt', options: {} }
+  { url: 'wss://demo.tbmq.io/mqtt', options: { username: 'demo' }, backup: false },
+  { url: 'wss://broker.emqx.io:8084/mqtt', options: {}, backup: true },
+  { url: 'wss://broker.hivemq.com:8884/mqtt', options: {}, backup: true }
 ];
+const BACKUP_AFTER_MS = 6000;
 // When every broker stays silent this long, a locked-down proxy is the most
 // likely cause, so the room says so in plain words instead of "offline" for good.
 const BLOCKED_HINT_MS = 20000;
@@ -59,6 +58,9 @@ export const net = {
   online: new Set(),        // broker urls that are connected now
   seatTimer: 0,
   retryTimer: 0,
+  backupTimer: 0,
+  backupsOpen: false,
+  warned: new Set(),        // broker urls already named in the console
   retries: 0,
   lastSend: 0,
   connectToken: 0
@@ -126,6 +128,8 @@ function clearTimers() {
   net.slowTimer = 0;
   clearTimeout(net.retryTimer);
   net.retryTimer = 0;
+  clearTimeout(net.backupTimer);
+  net.backupTimer = 0;
   clearTimeout(net.seatTimer);
   net.seatTimer = 0;
 }
@@ -139,13 +143,43 @@ export function netDisconnect() {
   net.topic = '';
   net.broker = '';
   net.retries = 0;
+  net.backupsOpen = false;
+  net.warned.clear();
   setStatus('offline');
+}
+
+// A filtering proxy can serve this script from an encoded absolute URL, for
+// example https://proxy.example/voya/s/https%3A%2F%2Fsite%2Fmultiplayer.js.
+// A relative import then points at the proxy host and the client download fails.
+// Decode the real address first, so the client always has an absolute URL.
+function realModuleBase() {
+  const candidates = [];
+  try { candidates.push(new URL(import.meta.url).href); } catch { /* no module url */ }
+  try { candidates.push(document.baseURI); } catch { /* no document */ }
+  for (const href of candidates) {
+    const marker = href.toLowerCase().indexOf('https%3a%2f%2f');
+    if (marker < 0) return href;
+    let tail = href.slice(marker);
+    if (/type=module$/i.test(tail)) tail = tail.replace(/(\?|&)type=module$/i, '');
+    try { return decodeURIComponent(tail); } catch { /* keep the raw URL */ }
+  }
+  return candidates[candidates.length - 1] || '';
+}
+
+function mqttSources() {
+  const list = [];
+  try {
+    const base = realModuleBase();
+    if (base) list.push(new URL(MQTT_PATH, base).href);
+  } catch { /* fall back to the relative path */ }
+  list.push('./' + MQTT_PATH);
+  return [...new Set(list)];
 }
 
 async function loadMqtt() {
   if (mqttConnect) return mqttConnect;
   // One blocked download host must not stop the game, so try each host in turn.
-  for (const url of MQTT_SOURCES) {
+  for (const url of mqttSources()) {
     try {
       const module = await import(/* @vite-ignore */ url);
       const connect = module.connect || module.default?.connect || null;
@@ -153,6 +187,21 @@ async function loadMqtt() {
         mqttConnect = connect;
         return mqttConnect;
       }
+    } catch { /* try the next route */ }
+    // A proxy that rejects the module import may still serve the file to fetch,
+    // so run the same file from a blob as a second route.
+    try {
+      const response = await fetch(url);
+      if (!response.ok) continue;
+      const blobUrl = URL.createObjectURL(new Blob([await response.text()], { type: 'text/javascript' }));
+      try {
+        const module = await import(/* @vite-ignore */ blobUrl);
+        const connect = module.connect || module.default?.connect || null;
+        if (connect) {
+          mqttConnect = connect;
+          return mqttConnect;
+        }
+      } finally { URL.revokeObjectURL(blobUrl); }
     } catch { /* try the next host */ }
   }
   throw new Error('MQTT client unavailable');
@@ -186,6 +235,8 @@ function scheduleRetry(token) {
     if (token !== net.connectToken) return;
     net.retries++;
     if (!net.online.size && net.retries > 4) setStatus('error', 'NO SERVER · CHECK PROXY');
+    // No broker holds the room, so the port-8084/8884 backups are worth a try.
+    if (!net.online.size) net.backupsOpen = true;
     openMissingBrokers(token);
   }, wait);
 }
@@ -193,6 +244,7 @@ function scheduleRetry(token) {
 function openMissingBrokers(token) {
   if (!mqttConnect) return;
   for (const spec of BROKERS) {
+    if (spec.backup && !net.backupsOpen) continue;
     if (!net.clients.has(spec.url)) openBroker(spec, token);
   }
 }
@@ -282,7 +334,11 @@ function openBroker(spec, token) {
     scheduleRetry(token);
   });
   client.on('error', (error) => {
-    console.warn('Multiplayer broker error:', url, error?.message || error);
+    // One quiet broker must not print a warning on every retry.
+    if (!net.online.size && !net.warned.has(url)) {
+      net.warned.add(url);
+      console.warn('Multiplayer broker unreachable:', url, error?.message || error);
+    }
     if (token !== net.connectToken) return;
     net.online.delete(url);
     net.clients.delete(url);
@@ -323,7 +379,14 @@ export async function netConnect({ kind, code, hash, name, planeId, capacity = R
     if (token !== net.connectToken || net.online.size) return;
     setStatus('error', 'NO SERVER · PROXY BLOCKS WEBSOCKET · PLAY SOLO');
   }, BLOCKED_HINT_MS);
+  net.backupsOpen = false;
   openMissingBrokers(token);
+  net.backupTimer = setTimeout(() => {
+    net.backupTimer = 0;
+    if (token !== net.connectToken || net.online.size) return;
+    net.backupsOpen = true;
+    openMissingBrokers(token);
+  }, BACKUP_AFTER_MS);
   return true;
 }
 
@@ -407,9 +470,8 @@ export async function netScanPublicServers(codes, timeoutMs = SCAN_MS) {
         seen.get(code).add(String(data.i).slice(0, 16));
       }
     };
-    // Try every broker, not just the first: on a locked-down network only the
-    // 443 one may answer.
-    for (const spec of BROKERS) {
+    // A scan is short and only needs the broker every pilot uses first.
+    for (const spec of BROKERS.filter((b) => !b.backup)) {
       let client;
       try {
         client = mqttConnect(spec.url, {
