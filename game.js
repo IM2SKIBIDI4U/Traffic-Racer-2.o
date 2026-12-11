@@ -1236,6 +1236,10 @@ gltfLoader.register((parser) => new SpecularGlossinessExtension(parser));
 //            "Airport" by Ford mondeo (tnikita)
 //   aircraft https://sketchfab.com/vendol21/collections/low-poly-airplanes-06869f5cdcf94bfe938daed3ea7706b8
 //            "Low Poly Airplanes" by chroma3d (vendol21)
+// The three airport buildings are public domain (CC0), no credit required:
+//   terminal https://mint.gg/free-3d-models/airport-terminal-building
+//   tower    https://mint.gg/free-3d-models/airport-control-tower
+//   hangar   https://mint.gg/free-3d-models/aircraft-hangar
 // assets/models/airport.glb is the terminal complex cut out of the supplied
 // airport archive (terminal, both piers, boarding bridges and the tower, with
 // node transforms baked) because the whole 1.6 M-triangle airfield is far too
@@ -1245,7 +1249,7 @@ gltfLoader.register((parser) => new SpecularGlossinessExtension(parser));
 // can never cost the player a 404 or an invisible aircraft.
 const MODEL_MANIFEST_URL = './assets/models/manifest.json';
 const MODEL_DIRECTORY = './assets/models/';
-const modelPack = { airport: null, airliner: null, aircraft: {}, files: {} };
+const modelPack = { airport: null, airliner: null, terminal: null, tower: null, hangar: null, aircraft: {}, files: {} };
 
 function loadModelManifest() {
   return fetch(MODEL_MANIFEST_URL, { cache: 'no-store' })
@@ -1266,6 +1270,9 @@ function loadModelManifest() {
       };
       add(manifest.airport, modelPack, 'airport');
       add(manifest.airliner, modelPack, 'airliner');
+      add(manifest.terminal, modelPack, 'terminal');
+      add(manifest.tower, modelPack, 'tower');
+      add(manifest.hangar, modelPack, 'hangar');
       for (const [planeId, file] of Object.entries(manifest.aircraft || {})) add(file, modelPack.aircraft, planeId);
       return Promise.all(jobs).then(() => modelPack);
     })
@@ -1377,13 +1384,107 @@ function fitSuppliedModel(source, bounds, axis, castShadow = true, faceForward =
 
 function modelLocalBox(object) {
   if (!object) return null;
-  const box = new THREE.Box3().setFromObject(object);
+  object.updateWorldMatrix(true, true);
   const parent = object.parent;
+  const toParent = new THREE.Matrix4();
   if (parent) {
     parent.updateWorldMatrix(true, false);
-    box.applyMatrix4(new THREE.Matrix4().copy(parent.matrixWorld).invert());
+    toParent.copy(parent.matrixWorld).invert();
   }
-  return box;
+  // Each mesh's own box, turned into the parent's space. A whole world-space
+  // box turned back is the box of a rotated box, which grows with the heading
+  // and made every building on a turned airport fit too large.
+  const matrix = new THREE.Matrix4();
+  const box = new THREE.Box3();
+  const bounds = new THREE.Box3();
+  object.traverse((node) => {
+    if (!node.isMesh || !node.geometry) return;
+    if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+    if (!node.geometry.boundingBox) return;
+    box.copy(node.geometry.boundingBox);
+    matrix.multiplyMatrices(toParent, node.matrixWorld);
+    bounds.union(box.applyMatrix4(matrix));
+  });
+  return bounds;
+}
+
+// A supplied building knows nothing about the game's metres, and its front (the
+// side with the doors, the jet bridges or the glazing) is +Z. Fit it into the
+// space its stand-in filled: the footprint by default, or the height for a
+// tower, whose base is too small to scale by. `yaw` turns the front to face the
+// way the sculpted building faced.
+function fitBuildingModel(source, bounds, yaw = 0, byHeight = false) {
+  if (!source || !bounds || bounds.isEmpty()) return null;
+  const model = source.clone(true);
+  model.traverse((node) => {
+    if (!node.isMesh) return;
+    node.castShadow = false;
+    node.receiveShadow = true;
+  });
+  if (yaw) model.rotation.y = yaw;
+  model.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  if (!size.x || !size.y || !size.z) return null;
+  const target = bounds.getSize(new THREE.Vector3());
+  // The last fifth of the tower stand-in is a thin antenna. Fit the model's own
+  // mast to the shaft below it, or the whole tower grows too fat.
+  const scale = byHeight
+    ? (target.y * 0.85) / size.y
+    : Math.min(target.x / size.x, target.z / size.z);
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  model.scale.setScalar(scale);
+  model.updateMatrixWorld(true);
+  box = new THREE.Box3().setFromObject(model);
+  const centre = box.getCenter(new THREE.Vector3());
+  const targetCentre = bounds.getCenter(new THREE.Vector3());
+  model.position.set(
+    targetCentre.x - centre.x,
+    bounds.min.y - box.min.y,
+    targetCentre.z - centre.z
+  );
+  return model;
+}
+
+// Swap one stand-in group for one supplied building. The group stays in the
+// scene but hidden, so the colliders built with it keep their place.
+function mountSuppliedBuilding(group, source, yaw, byHeight, label) {
+  if (!group || group.userData.suppliedModel || !source) return null;
+  const model = fitBuildingModel(source, modelLocalBox(group), yaw, byHeight);
+  if (!model) return null;
+  group.visible = false;
+  model.name = 'supplied_' + label;
+  group.parent.add(model);
+  group.userData.suppliedModel = model;
+  return model;
+}
+
+function mountSuppliedAirportTower(airport) {
+  if (!airport || !airport.towerCluster) return null;
+  const model = mountSuppliedBuilding(airport.towerCluster, modelPack.tower, 0, true, 'airport_tower');
+  if (!model) return null;
+  // The sculpted beacon sat above the old shaft; move it onto the model top so
+  // the tower still shows a blinking light.
+  const beacon = airport.towerBeacon;
+  const box = modelLocalBox(model);
+  if (beacon && box) beacon.position.y = box.max.y + 0.9;
+  console.info('Control tower supplied by the model pack:', modelPack.files.tower);
+  return model;
+}
+
+function mountSuppliedAirportHangar(airport) {
+  if (!airport || !airport.hangarCluster) return null;
+  // The model's door is its +Z end; the sculpted door faces doorSide * Z.
+  const yaw = airport.hangarCluster.userData.doorSide < 0 ? Math.PI : 0;
+  const model = mountSuppliedBuilding(airport.hangarCluster, modelPack.hangar, yaw, false, 'airport_hangar');
+  if (model) console.info('Hangar supplied by the model pack:', modelPack.files.hangar);
+  return model;
+}
+
+function mountSuppliedAirportBuildings(airport) {
+  mountSuppliedAirportModel(airport);
+  mountSuppliedAirportTower(airport);
+  mountSuppliedAirportHangar(airport);
 }
 
 function mountSuppliedAircraftModel(rig, planeId) {
@@ -1408,23 +1509,33 @@ function mountSuppliedAircraftModel(rig, planeId) {
 }
 
 function mountSuppliedAirportModel(airport) {
-  if (!airport || airport.suppliedModel || !modelPack.airport || !airport.terminalCluster) return;
+  if (!airport || airport.suppliedModel || !airport.terminalCluster) return;
+  // The international terminals use the supplied airport complex. The city
+  // terminal uses the newer CC0 terminal, whose jet bridges are on +Z.
+  const cityTerminal = airport.terminalSource === 'terminal';
+  const source = cityTerminal ? modelPack.terminal : modelPack.airport;
+  if (!source) return;
   // The model joins the terminal cluster's parent, so its footprint has to be
   // measured in that parent's space rather than in world metres. It is a large
   // static building on a small shadow map, so it receives shadows only: three
   // copies of an airport in the shadow pass cost more than the shade is worth.
-  const model = fitSuppliedModel(modelPack.airport, modelLocalBox(airport.terminalCluster), 'z', false);
+  const bounds = modelLocalBox(airport.terminalCluster);
+  const model = cityTerminal
+    ? fitBuildingModel(source, bounds, Math.PI / 2, false)
+    : fitSuppliedModel(source, bounds, 'z', false);
   if (!model) return;
   airport.terminalCluster.visible = false;
   model.name = 'supplied_airport';
-  airport.detail.add(model);
+  airport.terminalCluster.parent.add(model);
+  airport.terminalCluster.userData.suppliedModel = model;
   airport.suppliedModel = model;
-  console.info('Airport terminal supplied by the model pack:', modelPack.files.airport);
+  console.info('Airport terminal supplied by the model pack:', modelPack.files[cityTerminal ? 'terminal' : 'airport']);
 }
 
 function mountSuppliedModels() {
   if (cityPlaneRig) mountSuppliedAircraftModel(cityPlaneRig, selectedPlane);
-  for (const airport of cityIntlAirports) mountSuppliedAirportModel(airport);
+  for (const airport of cityIntlAirports) mountSuppliedAirportBuildings(airport);
+  if (cityAirport) mountSuppliedAirportBuildings(cityAirport);
   for (const rig of parkedAirlinerRigs) mountSuppliedParkedAirliner(rig);
 }
 loadModelManifest().then(mountSuppliedModels);
@@ -9501,6 +9612,11 @@ function buildAirportTerminal(spec, detail, mats, solids, x, length, width, heig
   return cluster;
 }
 function buildAirportControlTower(mats, detail, solids, x, z, towerHeight = 36, index = 0) {
+  // The shaft, bands and cab live in one group so a supplied tower can take
+  // their place; the beacon stays outside so it can move to the model's top.
+  const cluster = new THREE.Group();
+  cluster.name = 'intl_tower_cluster';
+  detail.add(cluster);
   const pad = airportBox(20, 0.3, 20, mats.apron);
   pad.name = 'intl_tower_pad';
   pad.position.set(x, 0.06, z);
@@ -9540,11 +9656,20 @@ function buildAirportControlTower(mats, detail, solids, x, z, towerHeight = 36, 
   const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.55, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff3344, toneMapped: false }));
   beacon.name = 'intl_tower_beacon';
   beacon.position.set(x, towerHeight + 19.2, z);
-  detail.add(plinth, shaft, bandMesh, cab, ribMesh, cap, plant, antenna, beacon);
+  cluster.add(plinth, shaft, bandMesh, cab, ribMesh, cap, plant, antenna);
+  detail.add(beacon);
+  cluster.userData.beacon = beacon;
   solids.push(plinth, shaft);
   cityIslandBeacons.push({ light: beacon, phase: index * 1.3 });
+  return cluster;
 }
 function buildAirportHangar(mats, detail, solids, x, z, width = 58, depth = 44, height = 12, doorSide = -1) {
+  // One group so a supplied hangar can replace the walls, roof and door while
+  // its door keeps the side the airport was built with.
+  const cluster = new THREE.Group();
+  cluster.name = 'intl_hangar_cluster';
+  cluster.userData.doorSide = doorSide;
+  detail.add(cluster);
   const radius = width / 2;
   const back = airportBox(width, height, 1, mats.wall);
   back.position.set(x, height / 2, z - doorSide * depth / 2);
@@ -9555,7 +9680,7 @@ function buildAirportHangar(mats, detail, solids, x, z, width = 58, depth = 44, 
   const sideMesh = new THREE.Mesh(mergeGeometries(sides), mats.wall);
   sideMesh.position.set(x, 0, z);
   for (const geometry of sides) geometry.dispose();
-  detail.add(back, sideMesh);
+  cluster.add(back, sideMesh);
   solids.push(back, sideMesh);
   // Arched roof: half a cylinder, axis down the hangar's depth.
   const roof = new THREE.Mesh(
@@ -9565,13 +9690,13 @@ function buildAirportHangar(mats, detail, solids, x, z, width = 58, depth = 44, 
   roof.name = 'intl_hangar_roof';
   roof.rotation.x = -Math.PI / 2;
   roof.position.set(x, height, z);
-  detail.add(roof);
+  cluster.add(roof);
   // Door frame and the ribbed slats that make it read as a hangar door.
   const frame = airportBox(width + 2, 1.2, 1.6, mats.steel);
   frame.position.set(x, height, z + doorSide * (depth / 2 + 0.4));
   const door = airportBox(width * 0.82, height * 0.86, 0.5, mats.dark);
   door.position.set(x, height * 0.43, z + doorSide * (depth / 2 + 0.9));
-  detail.add(frame, door);
+  cluster.add(frame, door);
   const slats = [];
   for (let at = 1.2; at < height * 0.86; at += 1.4) {
     slats.push(new THREE.BoxGeometry(width * 0.82, 0.08, 0.08).translate(0, at, 0));
@@ -9579,7 +9704,8 @@ function buildAirportHangar(mats, detail, solids, x, z, width = 58, depth = 44, 
   const slatMesh = new THREE.Mesh(mergeGeometries(slats), mats.steel);
   slatMesh.position.set(x, 0, z + doorSide * (depth / 2 + 1.18));
   for (const geometry of slats) geometry.dispose();
-  detail.add(slatMesh);
+  cluster.add(slatMesh);
+  return cluster;
 }
 function buildAirportFuelFarm(mats, detail, solids, x, z) {
   const tankMaterial = mats.steel;
@@ -9902,9 +10028,9 @@ function buildCityInternationalAirport(spec, index) {
   // Control tower, back from the terminal end.
   const towerZ = -halfLength + 62;
   const towerX = terminalX - 24;
-  buildAirportControlTower(mats, detail, solids, towerX, towerZ, 36, index);
+  const towerCluster = buildAirportControlTower(mats, detail, solids, towerX, towerZ, 36, index);
   // Hangar and fuel farm opposite the terminal end.
-  buildAirportHangar(mats, detail, solids, terminalX - 6, halfLength - 92, 58, 44, 13);
+  const hangarCluster = buildAirportHangar(mats, detail, solids, terminalX - 6, halfLength - 92, 58, 44, 13);
   buildAirportFuelFarm(mats, detail, solids, terminalX - 38, halfLength - 138);
   // Name board facing the runway.
   const sign = new THREE.Mesh(
@@ -9949,10 +10075,11 @@ function buildCityInternationalAirport(spec, index) {
   cityLandingSites.push(site);
   const airport = {
     ...spec, index, topY, group, detail, site, halfWidth, halfLength,
-    terminalX, terminalLength, terminalWidth, terminalCluster
+    terminalX, terminalLength, terminalWidth, terminalCluster,
+    towerCluster, towerBeacon: towerCluster.userData.beacon, hangarCluster
   };
   cityIntlAirports.push(airport);
-  mountSuppliedAirportModel(airport);
+  mountSuppliedAirportBuildings(airport);
   return group;
 }
 function buildCityInternationalAirports() {
@@ -10216,6 +10343,11 @@ function buildCityAirport() {
   const solids = [];
   const airportMats = { wall: wallMaterial, steel: material(0x8d959c, 0.42, 0.55), glass: glassMaterial, roof: roofMaterial, dark: trimMaterial };
 
+  // The city terminal's hall, glazing, roof and canopy live in one group, so a
+  // supplied terminal can replace them and leave the sign and apron in place.
+  const terminalCluster = new THREE.Group();
+  terminalCluster.name = 'city_terminal_cluster';
+  group.add(terminalCluster);
   const terminal = airportBox(40, 11, 36, wallMaterial);
   terminal.name = 'airport_terminal';
   terminal.position.set(-120, 5.5, 14);
@@ -10237,7 +10369,7 @@ function buildCityAirport() {
     const gable = new THREE.Mesh(new THREE.CircleGeometry(5.7, 24, 0, Math.PI), glassMaterial);
     gable.position.set(-120, 11, 14 + end * 18.96);
     gable.rotation.y = end < 0 ? Math.PI : 0;
-    group.add(gable);
+    terminalCluster.add(gable);
   }
   const terminalCanopy = airportBox(7, 0.42, 38, roofMaterial);
   terminalCanopy.name = 'airport_terminal_canopy';
@@ -10255,11 +10387,12 @@ function buildCityAirport() {
   sign.name = 'airport_sign';
   sign.position.set(-99.65, 9.6, 14);
   sign.rotation.y = Math.PI / 2;
-  group.add(terminal, terminalGlass, terminalRibs, terminalRoof, terminalCanopy, terminalColumnMesh, sign);
+  terminalCluster.add(terminal, terminalGlass, terminalRibs, terminalRoof, terminalCanopy, terminalColumnMesh);
+  group.add(sign);
   solids.push(terminal);
 
-  buildAirportHangar(airportMats, group, solids, -76, 79, 40, 34, 12);
-  buildAirportControlTower(airportMats, group, solids, -105.5, -29, 26, 2);
+  const hangarCluster = buildAirportHangar(airportMats, group, solids, -76, 79, 40, 34, 12);
+  const towerCluster = buildAirportControlTower(airportMats, group, solids, -105.5, -29, 26, 2);
   buildAirportFuelFarm(airportMats, group, solids, -84, -44);
   buildCityAirportApronDetail(group);
 
@@ -10319,6 +10452,8 @@ function buildCityAirport() {
   cityAirport = {
     group,
     runway: decks[0],
+    terminalCluster, terminalSource: 'terminal',
+    towerCluster, towerBeacon: towerCluster.userData.beacon, hangarCluster,
     deckY,
     heading,
     center: { x: start.x + Math.sin(heading) * 140, z: start.z + Math.cos(heading) * 140 },
@@ -10328,6 +10463,7 @@ function buildCityAirport() {
     spawn: { x: start.x + Math.sin(heading) * 62, y: deckY + 0.2, z: start.z + Math.cos(heading) * 62, heading }
   };
   registerCityAirportSite();
+  mountSuppliedAirportBuildings(cityAirport);
   if (cityPlaneRig) {
     // Park the plane on the new threshold instead of on a random street.
     cityPlaneRig.position.set(cityAirport.spawn.x, cityAirport.spawn.y, cityAirport.spawn.z);
@@ -14440,6 +14576,19 @@ window.__cityModelPack = () => {
     plane: cityPlaneRig?.userData.suppliedModel ? describe(cityPlaneRig.userData.suppliedModel) : null,
     standIn: cityPlaneRig ? describe(cityPlaneRig) : null,
     airportsWithModel: cityIntlAirports.filter((airport) => airport.suppliedModel).length,
+    buildings: [cityAirport, ...cityIntlAirports].filter(Boolean).map((airport) => {
+      const entry = (cluster) => ({
+        supplied: !!(cluster && cluster.userData.suppliedModel),
+        model: cluster && cluster.userData.suppliedModel ? describe(cluster.userData.suppliedModel) : null,
+        cluster: cluster ? describe(cluster) : null
+      });
+      return {
+        name: airport.name || 'CITY AIRPORT',
+        terminal: entry(airport.terminalCluster),
+        tower: entry(airport.towerCluster),
+        hangar: entry(airport.hangarCluster)
+      };
+    }),
     parkedAirliners: parkedAirlinerRigs.map((rig) => {
       const world = rig.getWorldPosition(new THREE.Vector3());
       const box = new THREE.Box3().setFromObject(rig);

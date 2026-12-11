@@ -2,6 +2,9 @@
   "note": "Slots for the supplied GLB models. A plane gets its file only when its own id is listed here; the rest use the sculpted in-game 3D shapes from AIRCRAFT_SHAPES.",
   "airport": "airport.glb",
   "airliner": "plane-airliner.glb",
+  "terminal": "airport-terminal.glb",
+  "tower": "airport-tower.glb",
+  "hangar": "airport-hangar.glb",
   "aircraft": {
     "skyhawk": "plane-prop.glb",
     "corsair": "plane-turboprop.glb",
