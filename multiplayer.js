@@ -151,29 +151,54 @@ export function netDisconnect() {
 // A filtering proxy can serve this script from an encoded absolute URL, for
 // example https://proxy.example/voya/s/https%3A%2F%2Fsite%2Fmultiplayer.js.
 // A relative import then points at the proxy host and the client download fails.
-// Decode the real address first, so the client always has an absolute URL.
-function realModuleBase() {
+// Decode the real address, so the client always has an absolute URL.
+function moduleUrl() {
   const candidates = [];
   try { candidates.push(new URL(import.meta.url).href); } catch { /* no module url */ }
   try { candidates.push(document.baseURI); } catch { /* no document */ }
-  for (const href of candidates) {
+  return candidates;
+}
+
+function realModuleBase() {
+  for (const href of moduleUrl()) {
     const marker = href.toLowerCase().indexOf('https%3a%2f%2f');
     if (marker < 0) return href;
     let tail = href.slice(marker);
     if (/type=module$/i.test(tail)) tail = tail.replace(/(\?|&)type=module$/i, '');
     try { return decodeURIComponent(tail); } catch { /* keep the raw URL */ }
   }
-  return candidates[candidates.length - 1] || '';
+  return moduleUrl().pop() || '';
 }
 
+// The encoded route of this script with the file name cut off, so the proxy can
+// serve the client from the same place it served this script. A proxy that is the
+// only way to the site keeps working; the encoded form is tried first for that.
+function proxySiblingBase() {
+  for (const href of moduleUrl()) {
+    const marker = href.toLowerCase().indexOf('https%3a%2f%2f');
+    if (marker < 0) continue;
+    const tail = href.slice(marker).split(/[?#]/)[0];
+    const cut = tail.toLowerCase().lastIndexOf('%2f');
+    if (cut < 0) continue;
+    return href.slice(0, marker) + tail.slice(0, cut + 3);
+  }
+  return '';
+}
+
+// Three routes to the client, in order: through the proxy that served this
+// script, straight from the real site, and the plain relative path.
 function mqttSources() {
   const list = [];
+  try {
+    const proxied = proxySiblingBase();
+    if (proxied) list.push(proxied + MQTT_PATH);
+  } catch { /* fall back to the next route */ }
   try {
     const base = realModuleBase();
     if (base) list.push(new URL(MQTT_PATH, base).href);
   } catch { /* fall back to the relative path */ }
   list.push('./' + MQTT_PATH);
-  return [...new Set(list)];
+  return [...new Set(list.filter(Boolean))];
 }
 
 async function loadMqtt() {
@@ -366,10 +391,15 @@ export async function netConnect({ kind, code, hash, name, planeId, capacity = R
     hello: handlers?.hello || null
   };
   setStatus('connecting');
-  try {
-    await loadMqtt();
-  } catch {
-    if (token === net.connectToken) setStatus('error', 'CLIENT LOAD FAILED');
+  // A proxy can drop the first download while it opens its own tunnel, so try
+  // the client twice before the room gives up. The game still flies either way.
+  let clientReady = false;
+  for (let attempt = 0; attempt < 2 && !clientReady; attempt++) {
+    if (attempt) await new Promise((wait) => setTimeout(wait, 1500));
+    try { await loadMqtt(); clientReady = true; } catch { /* try once more */ }
+  }
+  if (!clientReady) {
+    if (token === net.connectToken) setStatus('error', 'ROOM CLIENT DID NOT LOAD · PLAY SOLO');
     return false;
   }
   if (token !== net.connectToken) return false;
@@ -391,7 +421,8 @@ export async function netConnect({ kind, code, hash, name, planeId, capacity = R
 }
 
 // Call once at start-up from a network that may block the broker sockets. The
-// message list needs no socket: every script is served from this folder.
+// game needs no socket and no extra download to fly, so this check opens no
+// socket and fetches no client: both wait until the player joins a room.
 const REQUIRED_MODULES = ['three', 'three/addons/loaders/GLTFLoader.js', 'three/addons/loaders/DRACOLoader.js'];
 
 export async function netProxyCheck() {
@@ -399,35 +430,7 @@ export async function netProxyCheck() {
   for (const name of REQUIRED_MODULES) {
     try { await import(/* @vite-ignore */ name); } catch { failed.push(name); }
   }
-  let brokerOpen = false;
-  try { await loadMqtt(); } catch { failed.push('mqtt client'); }
-  if (!failed.length) {
-    // A socket to a 443 broker is the only part a proxy can still stop. It is not
-    // required to fly, so a failure here is a note, not a blocked game.
-    brokerOpen = await new Promise((resolve) => {
-      let client;
-      const done = (ok) => {
-        clearTimeout(stop);
-        try { client?.end(true); } catch { /* already closed */ }
-        resolve(ok);
-      };
-      const stop = setTimeout(() => done(false), 6000);
-      try {
-        client = mqttConnect(BROKERS[0].url, {
-          clientId: 'osky-check-' + randomId(),
-          keepalive: 20,
-          clean: true,
-          reconnectPeriod: 0,
-          connectTimeout: 5000,
-          protocolVersion: 4,
-          ...(BROKERS[0].options || {})
-        });
-      } catch { done(false); return; }
-      client.on('connect', () => done(true));
-      client.on('error', () => done(false));
-    });
-  }
-  return { modulesOk: !failed.length, failed, onlineOk: brokerOpen };
+  return { modulesOk: !failed.length, failed, onlineOk: net.online.size > 0 };
 }
 
 // Count the pilots in a set of public rooms. Temporary clients subscribe to

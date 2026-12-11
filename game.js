@@ -4,7 +4,7 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { applyCameraMode, cameraLocalOffsets, currentCameraMode } from './camera-modes.js?v=209';
-import { net, netConnect, netDisconnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers, netProxyCheck } from './multiplayer.js?v=8';
+import { net, netConnect, netDisconnect, netPublish, netTick, roomKey, sanitizeCode, netScanPublicServers, netProxyCheck } from './multiplayer.js?v=9';
 
 // Meshoptimizer gives a proper topology-preserving LOD, so the heavy imported
 // models lose detail without the pinholes a naive vertex weld leaves behind.
@@ -11405,22 +11405,16 @@ let multiplayerFallbackSteps = 0;
 let multiplayerStatusTimer = 0;
 let proxyReport = null;
 // A proxy can stop a socket, and this game needs none to fly: every script and
-// model is served from this folder. This check tells the player which part a
-// locked-down network blocks, in one plain sentence.
+// model is served from this folder. This check names the part a locked-down
+// network blocks, in one plain sentence. It opens no socket and downloads no
+// client, so the page makes no room traffic until the player joins a room.
 async function probeProxyNetwork() {
   try {
     const result = await netProxyCheck();
     proxyReport = result;
-    if (!result.modulesOk) {
-      // The room client could not load. The game still flies.
-      if (net.status !== 'online') {
-        multiplayerServerCounts = new Map(PUBLIC_SERVER_CODES.map((code) => [code, 0]));
-        renderServerList();
-      }
-      return;
-    }
-    if (!result.onlineOk && !net.online.size) {
-      setTimeout(() => { if (net.status !== 'online') ensureMultiplayerConnection(); }, 6000);
+    if (!result.modulesOk && net.status !== 'online') {
+      multiplayerServerCounts = new Map(PUBLIC_SERVER_CODES.map((code) => [code, 0]));
+      renderServerList();
     }
   } catch { /* the check is optional */ }
 }
