@@ -8,8 +8,8 @@ import { net, netConnect, netDisconnect, netPublish, netTick, netRaw, roomKey, s
 import { createWarfare } from './warfare.js?v=27';
 import { cgAudioBlocked, cgOnAudioBlockedChange, cgGameplay, cgLoadingStop, cgStore, cgMidgameAd, cgHappytime, cgUser, cgOnUserChange } from './crazygames.js?v=8';
 import { createPhotographicPipeline } from './photographic.js?v=11';
-import { initPlaneDamage } from './plane-damage.js?v=48';
-import { buildRealAircraftModel, setWebModelListener } from './aircraft-models.js?v=12';
+import { initPlaneDamage } from './plane-damage.js?v=49';
+import { buildRealAircraftModel, setWebModelListener } from './aircraft-models.js?v=13';
 import { bulletHoles } from './bullet-holes.js?v=3';
 import { SPECIAL_ABILITIES, PILOT_RANKS, PILOT_XP_PER_RANK, PLANE_UPGRADE_COSTS, PILOT_CONTRACT_TYPES, PILOT_MISSION_MAX, PILOT_MISSION_SAVE_INTERVAL, PLANES } from './open-sky-data.js?v=1';
 import { createAudioEngine } from './open-sky-audio.js?v=3';
@@ -1499,7 +1499,9 @@ function installSkyEnvironment() {
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
     skyEnvironmentTexture = pmrem.fromEquirectangular(texture).texture;
-    scene.environment = graphicsQuality === 'low' ? null : skyEnvironmentTexture;
+    // Real life has reflections on every screen: the sky lights metal, glass
+    // and water on LOW too. The map is built once, so the cost is tiny.
+    scene.environment = skyEnvironmentTexture;
     scene.environmentIntensity = 0.62;
     texture.dispose();
     pmrem.dispose();
@@ -1527,7 +1529,7 @@ function installSkyHdri() {
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const pmrem = new THREE.PMREMGenerator(renderer);
     skyEnvironmentTexture = pmrem.fromEquirectangular(texture).texture;
-    scene.environment = graphicsQuality === 'low' ? null : skyEnvironmentTexture;
+    scene.environment = skyEnvironmentTexture;
     scene.environmentIntensity = 0.85;
     scene.background = texture;
     scene.backgroundIntensity = 1.0;
@@ -4390,7 +4392,7 @@ function applyActiveGraphicsQuality() {
   applySurfaceAnisotropy(true);
   applyQualityToSceneObjects();
   applyCloudQuality();
-  if(flightModeActive) { scene.fog.near = cheap ? 600 : 1300; scene.fog.far = cheap ? 1400 : 4600; }
+  if(flightModeActive) { scene.fog.near = cheap ? 900 : 1300; scene.fog.far = cheap ? 3200 : 4600; }
   if(dynamicLighting) applyDynamicLighting();
   if(skyHdriUnlocked) installSkyHdri();
   syncSettings();
@@ -4631,8 +4633,8 @@ const dynamicDuskSky = [new THREE.Color(0x2b3f78), new THREE.Color(0xff9455), ne
 const dynamicNightSky = [new THREE.Color(0x060d20), new THREE.Color(0x1b2c4d), new THREE.Color(0x0a1322)];
 // The blue top and pale horizon of the HDRI panorama, used on the water and in
 // the distance haze while the panorama is in view.
-const hdriDayTop = new THREE.Color(0x1c60b4);
-const hdriDayHorizon = new THREE.Color(0xa8cbe6);
+const hdriDayTop = new THREE.Color(0x2a66a8);
+const hdriDayHorizon = new THREE.Color(0xb6c9d6);
 const dynamicSunNoon = new THREE.Color(0xfff3e0);
 const dynamicSunLow = new THREE.Color(0xff8a3e);
 const dynamicMoonColor = new THREE.Color(0x9fb8e8);
@@ -4824,7 +4826,7 @@ skyUniforms.uSunColor.value.set(0xfff1d6);
 if (player?.userData.headlamp) player.userData.headlamp.intensity = 0;
 const fogScale=GRAPHICS_QUALITY_PRESETS[graphicsQuality].fogScale;
 // Flight needs the long view; the low driving fog would swallow the islands.
-if (flightModeActive) { scene.fog.near = graphicsQuality === 'low' ? 600 : 1300; scene.fog.far = graphicsQuality === 'low' ? 1400 : 4600; }
+if (flightModeActive) { scene.fog.near = graphicsQuality === 'low' ? 900 : 1300; scene.fog.far = graphicsQuality === 'low' ? 3200 : 4600; }
 else { scene.fog.near=140*fogScale; scene.fog.far=340*fogScale; }
 roadMat.roughness = 0.94;
 roadMat.metalness = 0.02;
@@ -10060,7 +10062,7 @@ function islandFbm(x, z, octaves = 4) {
 // Farmland: a patchwork of crop fields on the low open plains, the way the
 // island reads in Real Plane Damage: wheat, young crops, ploughed soil and
 // pasture in large beds edged by dark hedgerows. Returns null off the fields.
-const ISLAND_CROPS = [0xc9b872, 0x9fae62, 0x8ba458, 0x9c8262, 0xcfc38a, 0x769357, 0xbaa765];
+const ISLAND_CROPS = [0xbcae76, 0x8f9c62, 0x7d9159, 0x94795d, 0xc0b486, 0x6c8555, 0xab9a68];
 function islandFieldColor(x, z) {
   const fx = x / 112, fz = z / 112;
   const ix = Math.floor(fx), iz = Math.floor(fz);
@@ -10136,13 +10138,22 @@ function islandNaturalHeight(x, z) {
   let h = islandSmooth(0, 26, inland) * 3.4 + islandSmooth(22, 185, inland) * 3.6;
   const rolling = islandFbm(x * 0.0022 + 5.2, z * 0.0022 + 9.7, 4);
   h += islandSmooth(150, 560, inland) * (rolling - 0.38) * 42;
+  // Fine relief: knolls, gullies and small ridges break the smooth dome so the
+  // land reads like real ground instead of a shaded 3D shape.
+  if (inland > 24) {
+    const relief = islandSmooth(30, 170, inland);
+    h += relief * ((islandFbm(x * 0.012 + 3.4, z * 0.012 + 7.8, 3) - 0.5) * 9
+      + (islandFbm(x * 0.031 + 1.1, z * 0.031 + 5.6, 2) - 0.5) * 3.2);
+  }
   for (const peak of ISLAND_PEAKS) {
     const d = Math.hypot(x - peak.x, z - peak.z);
     if (d >= peak.radius) continue;
     const t = 1 - d / peak.radius;
     const rise = t * t * (3 - 2 * t);
     const grain = 0.78 + islandFbm(x * 0.0075 + peak.x * 0.01, z * 0.0075 + peak.z * 0.01, 3) * 0.44;
-    h += peak.height * Math.pow(rise, 1.55) * grain;
+    // Rock ribs and spurs on the high slopes give the mountain a real crest.
+    const ribs = 0.88 + islandFbm(x * 0.014 + peak.x * 0.013, z * 0.014 + peak.z * 0.017, 3) * 0.24;
+    h += peak.height * Math.pow(rise, 1.55) * grain * ribs;
   }
   // Rolling dips never sink below the water table, so the lowland plains stay
   // dry and the island has no stray ponds in its meadows.
@@ -10242,7 +10253,7 @@ function buildIslandTerrain() {
   }
   const bounds = ISLAND_BOUNDS;
   const detail = GRAPHICS_QUALITY_PRESETS[graphicsQuality].detail;
-  const step = deviceProfile.mobile ? 20 : detail >= 1 ? 10 : detail >= 0.8 ? 12 : 18;
+  const step = deviceProfile.mobile ? 14 : detail >= 1 ? 9 : detail >= 0.8 ? 11 : 14;
   const nx = Math.round((bounds.maxX - bounds.minX) / step) + 1;
   const nz = Math.round((bounds.maxZ - bounds.minZ) / step) + 1;
   const stepX = (bounds.maxX - bounds.minX) / (nx - 1), stepZ = (bounds.maxZ - bounds.minZ) / (nz - 1);
@@ -10251,10 +10262,12 @@ function buildIslandTerrain() {
     const z = bounds.minZ + iz * stepZ;
     for (let ix = 0; ix < nx; ix++) heights[iz * nx + ix] = islandHeightAt(bounds.minX + ix * stepX, z);
   }
-  const cSand = new THREE.Color(0xe6d7ad), cSandDark = new THREE.Color(0xb49f78), cMeadow = new THREE.Color(0x668a45),
-cLush = new THREE.Color(0x3a6136), cDry = new THREE.Color(0x9c9c5a), cForest = new THREE.Color(0x25452a);
-  const cRock = new THREE.Color(0x958c80), cRockDark = new THREE.Color(0x625b52), cSnow = new THREE.Color(0xf4f8fb);
-  const cFieldPasture = new THREE.Color(0x6f8f4a);
+  // Natural aerial-photo tones: muted olive and khaki grass, dark forest, pale
+  // dry soil. The old bright greens read as a cartoon lawn from the air.
+  const cSand = new THREE.Color(0xdfd2ad), cSandDark = new THREE.Color(0xb09c76), cMeadow = new THREE.Color(0x63784a),
+cLush = new THREE.Color(0x3b5134), cDry = new THREE.Color(0xa39a6b), cForest = new THREE.Color(0x263829);
+  const cRock = new THREE.Color(0x8f877c), cRockDark = new THREE.Color(0x5e574f), cSnow = new THREE.Color(0xf4f8fb);
+  const cFieldPasture = new THREE.Color(0x6c7a49);
   const c = new THREE.Color(), c2 = new THREE.Color();
   const positions = new Float32Array(nx * nz * 3);
   const colors = new Float32Array(nx * nz * 3);
@@ -10393,7 +10406,7 @@ function buildIslandForest() {
   const bounds = ISLAND_BOUNDS;
   const coniferParts = [];
   pushSceneryPart(coniferParts, new THREE.CylinderGeometry(0.34, 0.52, 2.6, 6, 1, true), new THREE.Color(0x5a422e), 0, 1.3, 0);
-  const coniferTones = [0x2a5034, 0x315c3a, 0x38673f, 0x427347];
+  const coniferTones = [0x24392b, 0x2a4231, 0x314a35, 0x2c4230];
   [[3.1, 3.4, 3.3], [2.45, 3.1, 5.5], [1.8, 2.8, 7.5], [1.1, 2.4, 9.3]].forEach(([radius, height, y], tier) => {
     pushSceneryPart(coniferParts, new THREE.ConeGeometry(radius, height, 6, 1, true), new THREE.Color(coniferTones[tier]), 0, y, 0);
   });
@@ -10401,7 +10414,7 @@ function buildIslandForest() {
   for (const part of coniferParts) part.dispose();
   const broadleafParts = [];
   pushSceneryPart(broadleafParts, new THREE.CylinderGeometry(0.42, 0.66, 3.4, 6, 1, true), new THREE.Color(0x6a5138), 0, 1.7, 0);
-  const leafTones = [0x4e7d3c, 0x5b8c42, 0x6a9a49, 0x5a8a3f, 0x467636];
+  const leafTones = [0x405b37, 0x49663c, 0x537241, 0x446239, 0x395233];
   [[0, 5.2, 0, 3.5], [1.9, 4.3, 0.7, 2.7], [-1.8, 4.5, -0.6, 2.6], [0.2, 4.2, -2.0, 2.4], [-0.4, 6.2, 0.5, 2.3]].forEach(([bx, by, bz, br], i) => {
     pushSceneryPart(broadleafParts, new THREE.IcosahedronGeometry(br, 0), new THREE.Color(leafTones[i % leafTones.length]), bx, by, bz, random() * 0.6, random() * 3, random() * 0.5, 1.05, 0.88, 1.05);
   });
@@ -10414,8 +10427,8 @@ function buildIslandForest() {
     r: tint, g: tint * (0.97 + random() * 0.06), b: tint * 0.95
   });
   const targets = [
-    { kind: 'conifer', list: conifers, count: Math.round(1150 * budget), tries: 11000 },
-    { kind: 'broadleaf', list: broadleaves, count: Math.round(620 * budget), tries: 4600 },
+    { kind: 'conifer', list: conifers, count: Math.round(1700 * budget), tries: 16000 },
+    { kind: 'broadleaf', list: broadleaves, count: Math.round(900 * budget), tries: 6800 },
     { kind: 'rock', list: boulders, count: Math.round(170 * budget), tries: 3000 }
   ];
   for (const target of targets) {
@@ -10573,13 +10586,11 @@ let cityCloudBounds = null;
 let cityCloudHaze = 0;
 var cityCloudBanks = [];
 var cityCloudMaterialSoft = null, cityCloudMaterialSolid = null;
-// The cloud look follows the live quality tier: blended, soft-edged puffs on
-// HIGH, MAX and desktop MEDIUM; solid fogged puffs on LOW and phones on MEDIUM.
+// Real cumulus has no hard edge, so every quality tier uses the soft, blended
+// puffs. The old solid spheres on LOW read as white balls in the sky.
 function applyCloudQuality() {
-  if (!cityCloudBanks.length || !cityCloudMaterialSoft || !cityCloudMaterialSolid) return;
-  const soft = graphicsQuality === 'high' || graphicsQuality === 'max' || (graphicsQuality === 'medium' && !deviceProfile.mobile);
-  const pick = soft ? cityCloudMaterialSoft : cityCloudMaterialSolid;
-  for (const mesh of cityCloudBanks) mesh.material = pick;
+  if (!cityCloudBanks.length || !cityCloudMaterialSoft) return;
+  for (const mesh of cityCloudBanks) mesh.material = cityCloudMaterialSoft;
 }
 let papiUnit = null;
 let papiState = null;
@@ -15206,8 +15217,8 @@ function enterFlightSim() {
   camera.updateProjectionMatrix();
   // Keep the next islands readable from the runway and let only the far chain
   // melt into the horizon haze.
-  scene.fog.near = graphicsQuality === 'low' ? 600 : 1300;
-  scene.fog.far = graphicsQuality === 'low' ? 1400 : 4600;
+  scene.fog.near = graphicsQuality === 'low' ? 900 : 1300;
+  scene.fog.far = graphicsQuality === 'low' ? 3200 : 4600;
   ensurePilotContract();
   pilotContractCooldown = 0;
   pilotBoost = 0;

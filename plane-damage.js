@@ -513,11 +513,13 @@ export function initPlaneDamage(engine) {
   }
 
   const FACADE_STYLES = {
-    glass: { kind: 'glass', seed: 11, wall: '#31485a', spandrel: '#24394a', mullion: '#a9b8c1', glassTop: '#8fb7d2', glassBottom: '#1f3646', lit: '#ffdc9e', base: '#18242d', rough: 0.55, metal: 0.35, chunk: 0x35566a, crown: 0x8fd4ff },
-    steel: { kind: 'steel', seed: 23, wall: '#778089', spandrel: '#5f686f', mullion: '#c2cad0', glassTop: '#88a3b5', glassBottom: '#263844', lit: '#ffdb92', base: '#39424a', rough: 0.62, metal: 0.4, chunk: 0x87919a, crown: 0xffc36b },
-    concrete: { kind: 'concrete', seed: 37, wall: '#a8a195', spandrel: '#8f887c', mullion: '#cfc9bd', glassTop: '#89a2b1', glassBottom: '#273845', lit: '#ffe4a8', base: '#4b4842', rough: 0.86, metal: 0.06, chunk: 0xa59e93, crown: 0xffe0ad },
-    brick: { kind: 'brick', seed: 53, wall: '#8d5a4a', spandrel: '#74473a', mullion: '#d2c5b6', glassTop: '#8aa0ad', glassBottom: '#273640', lit: '#ffd48a', base: '#33241f', rough: 0.9, metal: 0.04, chunk: 0x8b5848, crown: 0xff9b6b },
-    dark: { kind: 'dark', seed: 71, wall: '#2f3c48', spandrel: '#212d38', mullion: '#8b99a3', glassTop: '#7ba3ba', glassBottom: '#1d2f3b', lit: '#ffd27d', base: '#141c22', rough: 0.5, metal: 0.4, chunk: 0x3a4652, crown: 0x9fb6ff }
+    // Muted glass, stone and concrete tones, the way a real downtown looks in
+    // daylight: grey-blue glazing and warm grey frames, not saturated toy blue.
+    glass: { kind: 'glass', seed: 11, wall: '#3c4a55', spandrel: '#2b3640', mullion: '#b3bcc2', glassTop: '#95aec0', glassBottom: '#263845', lit: '#ffdc9e', base: '#1d262d', rough: 0.55, metal: 0.35, chunk: 0x3d4c57, crown: 0xa8bfd0 },
+    steel: { kind: 'steel', seed: 23, wall: '#778089', spandrel: '#5f686f', mullion: '#c2cad0', glassTop: '#8c9daa', glassBottom: '#2d3c46', lit: '#ffdb92', base: '#39424a', rough: 0.62, metal: 0.4, chunk: 0x87919a, crown: 0xd8b27e },
+    concrete: { kind: 'concrete', seed: 37, wall: '#a8a195', spandrel: '#8f887c', mullion: '#cfc9bd', glassTop: '#8c9dab', glassBottom: '#2b3a44', lit: '#ffe4a8', base: '#4b4842', rough: 0.86, metal: 0.06, chunk: 0xa59e93, crown: 0xe0c9a0 },
+    brick: { kind: 'brick', seed: 53, wall: '#8d5a4a', spandrel: '#74473a', mullion: '#d2c5b6', glassTop: '#8aa0ad', glassBottom: '#273640', lit: '#ffd48a', base: '#33241f', rough: 0.9, metal: 0.04, chunk: 0x8b5848, crown: 0xd6a27c },
+    dark: { kind: 'dark', seed: 71, wall: '#37424c', spandrel: '#28333d', mullion: '#8f9aa2', glassTop: '#879fb0', glassBottom: '#24343f', lit: '#ffd27d', base: '#182027', rough: 0.5, metal: 0.4, chunk: 0x3d4852, crown: 0xa9bccf }
   };
 
   // Tiling roof texture: gravel and bitumen sheets with seams and rain stains.

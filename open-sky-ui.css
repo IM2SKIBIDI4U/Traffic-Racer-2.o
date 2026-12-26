@@ -376,82 +376,85 @@
 .rpd-replay-foot .rpd-replay-hint { color: rgba(207, 228, 255, .62); }
 
 /* --- flight HUD ------------------------------------------------------------- */
-.rpd-hud-fps { color: #fff; text-shadow: 0 1px 4px rgba(3, 14, 26, .85); }
+/* A real cockpit display: thin white read-outs with a soft shadow directly over
+   the view. No dark rounded cards, no app-style buttons. */
+.rpd-hud-fps { color: rgba(255, 255, 255, .9); text-shadow: 0 1px 4px rgba(3, 14, 26, .9); }
 .rpd-cluster {
-  border-radius: 18px; padding: 7px 12px; border: 1px solid rgba(148, 200, 255, .3);
-  background: rgba(7, 20, 36, .84);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .09);
-  backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+  border-radius: 0; padding: 4px 10px; border: 0; background: none; box-shadow: none;
+  backdrop-filter: none; -webkit-backdrop-filter: none; gap: 12px;
 }
-.rpd-dial { background: conic-gradient(from 235deg, #8fdcff 0 calc(var(--fill) * 2.5deg), rgba(148, 200, 255, .2) 0 250deg, transparent 0); }
-.rpd-dial::before { background: rgba(7, 20, 36, .96); }
-.rpd-dial b { color: #fff; }
-.rpd-dial small { color: #a9c6e2; }
-.rpd-dial.power { background: conic-gradient(from 235deg, #ffb547 0 calc(var(--fill) * 2.5deg), rgba(148, 200, 255, .2) 0 250deg, transparent 0); }
-.rpd-dial.gear::before { background: rgba(125, 211, 252, .1); border: 1px dashed rgba(180, 220, 255, .34); }
-.rpd-dial.gear.down .rpd-gear-bars u { background: var(--os-mint); }
-.rpd-dial.gear.warn b { color: #ffb6aa; }
-.rpd-compass { color: #d7ebfa; letter-spacing: .2em; text-shadow: 0 1px 4px rgba(3, 14, 26, .85); }
-.rpd-hud-tr .rpd-pvp-pill, .rpd-res-top .rpd-pvp-pill {
-  border-radius: 12px; border: 1px solid rgba(148, 200, 255, .3); background: rgba(7, 20, 36, .84);
-  backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+.rpd-dial { background: conic-gradient(from 235deg, rgba(255, 255, 255, .82) 0 calc(var(--fill) * 2.5deg), rgba(255, 255, 255, .16) 0 250deg, transparent 0); }
+.rpd-dial::before { inset: 3px; background: rgba(8, 16, 24, .42); }
+.rpd-dial b { color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, .85); }
+.rpd-dial small { color: #e6eff6; text-shadow: 0 1px 3px rgba(0, 0, 0, .85); }
+.rpd-dial.power { background: conic-gradient(from 235deg, #ffb547 0 calc(var(--fill) * 2.5deg), rgba(255, 255, 255, .16) 0 250deg, transparent 0); }
+.rpd-dial.gear::before { background: rgba(8, 16, 24, .3); border: 1px dashed rgba(255, 255, 255, .4); }
+.rpd-dial.gear.down .rpd-gear-bars u { background: #8fe89a; }
+.rpd-dial.gear.warn b { color: #ffc2b8; }
+.rpd-compass { color: rgba(255, 255, 255, .92); letter-spacing: .22em; text-shadow: 0 1px 4px rgba(3, 14, 26, .9); }
+.rpd-hud-tr .rpd-pvp-pill {
+  border-radius: 4px; border: 1px solid rgba(255, 255, 255, .2); background: rgba(8, 18, 28, .42);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
 }
-#rpd-hud-pvp:hover { border-color: var(--os-sky-soft); }
-.rpd-pvp-pill.on .rpd-switch { background: var(--os-mint); }
+#rpd-hud-pvp:hover { border-color: rgba(255, 255, 255, .55); background: rgba(8, 18, 28, .62); }
+.rpd-pvp-pill.on .rpd-switch { background: #3fc060; }
 .rpd-hud-chip.cash {
-  border-radius: 12px; border: 1px solid rgba(61, 220, 151, .48);
-  background: rgba(7, 22, 36, .84);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .07);
-  backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+  border-radius: 4px; border: 1px solid rgba(255, 255, 255, .2);
+  background: rgba(8, 18, 28, .42); box-shadow: none;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
 }
-.rpd-hud-chip.cash b { color: #7df0bd; text-shadow: none; }
-.rpd-plus { background: var(--os-mint); color: #04241a; }
-#rpd-minimap { filter: drop-shadow(0 10px 20px rgba(0, 0, 0, .5)); }
-.rpd-hints { color: #f2f8ff; text-shadow: 0 1px 4px rgba(3, 14, 26, .9); }
-.rpd-hints kbd { min-width: 22px; border-radius: 6px; border: 1px solid rgba(148, 200, 255, .36); background: rgba(7, 20, 36, .78); color: #fff; }
+.rpd-hud-chip.cash b { color: #fff; text-shadow: 0 1px 3px rgba(0, 0, 0, .8); }
+.rpd-plus { background: rgba(61, 220, 151, .9); color: #04241a; }
+#rpd-minimap { filter: drop-shadow(0 6px 14px rgba(0, 0, 0, .45)); }
+.rpd-hints { color: rgba(255, 255, 255, .86); font-size: 10.5px; text-shadow: 0 1px 3px rgba(0, 0, 0, .9); }
+.rpd-hints kbd { min-width: 20px; border-radius: 3px; border: 1px solid rgba(255, 255, 255, .36); background: rgba(8, 18, 28, .46); color: #fff; }
+.rpd-hints span { opacity: .9; }
 .rpd-hud-actions .rpd-act {
-  border-radius: 12px; border: 1px solid rgba(148, 200, 255, .28); background: rgba(7, 20, 36, .84); color: #eaf6ff;
-  letter-spacing: .08em;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .08);
-  backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+  border-radius: 3px; border: 1px solid transparent; background: transparent; color: rgba(255, 255, 255, .9);
+  letter-spacing: .12em; text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+  box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
 }
-.rpd-hud-actions .rpd-act:hover { border-color: var(--os-sky-soft); background: rgba(22, 52, 84, .92); }
-.rpd-hud-actions .rpd-act.danger { border-color: rgba(255, 130, 118, .6); color: #ffd2cc; }
-.rpd-hud-actions .rpd-act.ability { border-color: rgba(255, 181, 71, .7); color: #ffe3b3; }
-.rpd-hud-actions .rpd-act.ability.ready { background: rgba(88, 58, 8, .8); box-shadow: inset 0 0 0 1px rgba(255, 181, 71, .25); }
-.rpd-hud-actions .rpd-act.ability.active { background: linear-gradient(180deg, #ffce7a, #ffb547); color: #2a1a00; border-color: #ffedc4; }
+.rpd-hud-actions .rpd-act kbd { background: rgba(8, 18, 28, .46); border-color: rgba(255, 255, 255, .36); }
+.rpd-hud-actions .rpd-act:hover { border-color: rgba(255, 255, 255, .32); background: rgba(8, 18, 28, .55); }
+.rpd-hud-actions .rpd-act.danger { border-color: transparent; color: #ffd9d2; }
+.rpd-hud-actions .rpd-act.ability { border-color: transparent; color: #ffe3b3; }
+.rpd-hud-actions .rpd-act.ability.ready { background: rgba(88, 58, 8, .55); box-shadow: none; }
+.rpd-hud-actions .rpd-act.ability.active { background: linear-gradient(180deg, #ffce7a, #ffb547); color: #2a1a00; border-color: #ffedc4; text-shadow: none; }
 .rpd-hud-damage {
-  border-radius: 16px; border: 1px solid rgba(148, 200, 255, .26);
-  background: rgba(7, 20, 36, .82);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, .32), inset 0 1px 0 rgba(255, 255, 255, .07);
-  backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+  border-radius: 0; border: 0; background: none; box-shadow: none;
+  backdrop-filter: none; -webkit-backdrop-filter: none; width: 200px; padding: 4px 0;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
 }
-.rpd-dmg-head span { color: #a9c6e2; letter-spacing: .18em; }
-.rpd-hull-bar { border-radius: 999px; background: rgba(148, 200, 255, .18); }
-.rpd-hull-bar i { border-radius: 999px; background: linear-gradient(90deg, #3ddc97, #8ff0bd); }
+.rpd-dmg-head span { color: rgba(255, 255, 255, .88); letter-spacing: .2em; }
+.rpd-dmg-head b { color: #fff; }
+.rpd-hull-bar { border-radius: 1px; background: rgba(255, 255, 255, .24); height: 4px; }
+.rpd-hull-bar i { border-radius: 1px; background: rgba(255, 255, 255, .92); }
 .rpd-hull-bar i.low { background: linear-gradient(90deg, #ff6b6b, #ffb547); }
-.rpd-part { color: #cfe4f7; }
-.rpd-part i { border-radius: 999px; background: rgba(148, 200, 255, .16); }
-.rpd-part i b { border-radius: 999px; background: linear-gradient(90deg, #3ddc97, #8ff0bd); }
-.rpd-part em { color: #b9f5d6; }
+.rpd-part { color: rgba(255, 255, 255, .9); font-size: 10px; }
+.rpd-part i { border-radius: 1px; background: rgba(255, 255, 255, .2); height: 3px; }
+.rpd-part i b { border-radius: 1px; background: rgba(255, 255, 255, .9); }
+.rpd-part em { color: rgba(255, 255, 255, .92); }
 .rpd-part.hurt i b { background: #ffb547; }
 .rpd-part.hurt em { color: #ffe3b3; }
 .rpd-part.dead { color: #ffb3ad; }
 .rpd-part.dead i b { background: #ff6b6b; }
 .rpd-part.dead em { color: #ffb3ad; }
 #rpd-feed .rpd-feed-row {
-  border-radius: 10px; border: 1px solid rgba(148, 200, 255, .2); border-right: 3px solid var(--os-sky);
-  background: rgba(7, 20, 36, .86); color: #eaf6ff; letter-spacing: .05em;
+  border-radius: 3px; border: 0; border-right: 2px solid rgba(255, 255, 255, .7);
+  background: rgba(8, 18, 28, .6); color: rgba(255, 255, 255, .94); letter-spacing: .06em;
 }
 #rpd-feed .rpd-feed-row.cash, #rpd-feed .rpd-feed-row.good { border-right-color: #3ddc97; color: #c2f5da; }
 #rpd-feed .rpd-feed-row.bad { border-right-color: #ff6b6b; color: #ffc9c2; }
 #rpd-feed .rpd-feed-row.warn { border-right-color: #ffb547; color: #ffe6bb; }
 #rpd-feed .rpd-feed-row.hit { border-right-color: #8fdcff; color: #d6f2ff; }
 #rpd-toast {
-  border-radius: 12px; border: 1px solid rgba(143, 220, 255, .6); background: rgba(7, 20, 36, .95);
-  color: var(--os-text); letter-spacing: .08em; box-shadow: 0 12px 30px rgba(0, 0, 0, .45);
+  border-radius: 4px; border: 1px solid rgba(255, 255, 255, .32); background: rgba(8, 18, 28, .78);
+  color: #fff; letter-spacing: .08em; box-shadow: none;
 }
-#rpd-missile-warn { border-radius: 14px; border: 1px solid #ff8a7e; background: rgba(84, 12, 12, .92); box-shadow: 0 0 30px rgba(255, 90, 60, .42); }
+#rpd-missile-warn {
+  border-radius: 4px; border: 1px solid rgba(255, 140, 124, .75); background: rgba(46, 8, 8, .55);
+  box-shadow: 0 0 20px rgba(255, 90, 60, .25); text-shadow: 0 1px 3px rgba(0, 0, 0, .9);
+}
 
 /* touch fire buttons follow the new theme */
 body.touch-device .rpd-touch-fire button { border-radius: 14px; border: 1px solid rgba(143, 220, 255, .5); background: rgba(7, 20, 36, .94); color: #eaf6ff; }

@@ -2171,13 +2171,13 @@ function buildWebTemplate(id, scene) {
     const hint = webPartHint((o.name || '') + ' ' + ((o.parent && o.parent.name) || ''));
     let mat = Array.isArray(o.material) ? o.material[0] : o.material;
     if (!mat) return;
-    // Many downloaded PBR models carry high metalness values that only look
-    // right with an HDRI environment. The game has none on low graphics, so
-    // limit metalness: the paint stays the same white or colour in every mode.
+    // Every quality tier now has the sky environment map, so downloaded PBR
+    // models can keep real metal parts. Metalness stays capped at 0.6 so bare
+    // paint never turns into a mirror under the bright sky.
     if (mat.isMeshStandardMaterial && !mat.userData.rpdTuned) {
       mat.userData.rpdTuned = true;
-      if (mat.metalness > 0.18) mat.metalness = 0.18;
-      mat.envMapIntensity = 1.0;
+      if (mat.metalness > 0.6) mat.metalness = 0.6;
+      mat.envMapIntensity = 1.1;
     }
     const colAttr = o.geometry.attributes.color || null;
     // Some primitives use a vertex-colour material but have no colour data.
