@@ -369,8 +369,20 @@ export function initPlaneDamage(engine) {
       g.fillStyle = rng() < 0.5 ? 'rgba(0,0,0,.05)' : 'rgba(255,255,255,.05)';
       g.fillRect(rng() * W, rng() * H, 1 + rng() * 3, 1 + rng() * 2);
     }
-    // Kept below full metal so the towers stay readable on LOW, where there is
-    // no environment map to reflect and a pure metal would go black.
+    // Weathering: rain streaks run down from the slabs and a soft dark band
+    // anchors the foot of the wall, so towers stop reading as clean toy boxes.
+    for (let i = 0; i < 46; i++) {
+      const x = rng() * W, y0 = rng() * H * 0.8, len = 20 + rng() * 140;
+      const sg = g.createLinearGradient(x, y0, x, y0 + len);
+      sg.addColorStop(0, 'rgba(30,28,26,' + (0.05 + rng() * 0.07).toFixed(3) + ')');
+      sg.addColorStop(1, 'rgba(30,28,26,0)');
+      g.fillStyle = sg; g.fillRect(x, y0, 1 + rng() * 3, len);
+    }
+    const foot = g.createLinearGradient(0, H * 0.84, 0, H);
+    foot.addColorStop(0, 'rgba(0,0,0,0)'); foot.addColorStop(1, 'rgba(0,0,0,.22)');
+    g.fillStyle = foot; g.fillRect(0, H * 0.84, W, H * 0.16);
+    // A little below full metal so the towers stay readable even if the sky
+    // environment map fails to build and a pure metal would go black.
     const rGlass = Math.round(255 * (glassy ? 0.12 : 0.24));
     const mGlass = Math.round(255 * (glassy ? 0.62 : 0.42));
     const mullion = styleDef.mullion;
@@ -564,7 +576,7 @@ export function initPlaneDamage(engine) {
           map: maps.map, bumpMap: maps.bump, bumpScale: 0.6,
           roughnessMap: maps.rough, roughness: 1, metalnessMap: maps.metal, metalness: 1,
           emissiveMap: maps.emissive, emissive: 0xffffff, emissiveIntensity: 0.12,
-          envMapIntensity: 1.15
+          envMapIntensity: 1.35
         });
       }
       chunkMaterials.set(name, new T.MeshStandardMaterial({ color: style.chunk, roughness: 0.88, metalness: 0.06 }));
@@ -839,6 +851,17 @@ export function initPlaneDamage(engine) {
     } else {
       const lowerH = h * 0.62;
       addBoxMesh(group, w, lowerH, d, buildingMaterials[styleName + '_tall'], 0, lowerH / 2, 0);
+      // Stone and steel piers break the flat walls with real depth and shade.
+      const pierMat = chunkMaterials.get(styleName) || rooftopMetalMat;
+      const pierTop = h > 40 ? lowerH : h;
+      if (pierTop > 16) {
+        for (const side of [-1, 1]) {
+          for (const off of [-0.3, 0, 0.3]) {
+            addBoxMesh(group, w * 0.075, pierTop, 0.8, pierMat, off * w, pierTop / 2, side * (d / 2 + 0.25), false);
+            addBoxMesh(group, 0.8, pierTop, d * 0.075, pierMat, side * (w / 2 + 0.25), pierTop / 2, off * d, false);
+          }
+        }
+      }
       if (h > 40) {
         const upperH = h * 0.26;
         addBoxMesh(group, w * 0.74, upperH, d * 0.74, buildingMaterials[styleName + '_tall'], 0, lowerH + upperH / 2, 0);
@@ -3162,9 +3185,11 @@ export function initPlaneDamage(engine) {
       '      <div><kbd>J</kbd><span>Fire</span></div>',
       '      <div><kbd>K</kbd><span>Missile</span></div>',
       '      <div><kbd>V</kbd><span>Flare</span></div>',
-      '      <div><kbd>W</kbd><kbd>S</kbd><span>Steer</span></div>',
+      '      <div><kbd>W</kbd><kbd>S</kbd><span>Pitch</span></div>',
       '      <div><kbd>A</kbd><kbd>D</kbd><span>Roll</span></div>',
       '      <div><kbd>Q</kbd><kbd>E</kbd><span>Yaw</span></div>',
+      '      <div><kbd>Z</kbd><span>Flaps</span></div>',
+      '      <div><kbd>G</kbd><span>Gear</span></div>',
       '      <div><kbd>SHIFT</kbd><kbd>CTRL</kbd><span>Power</span></div>',
       '      <div><kbd>M</kbd><span>Map</span></div>',
       '      <div><kbd>T</kbd><span>Weather</span></div>',
@@ -4195,7 +4220,8 @@ export function initPlaneDamage(engine) {
       if (hasTerrain) {
         // The strip sits at its real place on the island; the chart already has
         // the ground under it.
-        if (isl.strip) drawRunway(g, X, Y, isl.x, isl.z, h, isl.strip, 16, scale, sat ? '#56749a' : '#39424a');
+        // 25 m matches the graded strip the engine bakes under this marker.
+        if (isl.strip) drawRunway(g, X, Y, isl.x, isl.z, h, isl.strip, 25, scale, sat ? '#56749a' : '#39424a');
         if (names) {
           const label = String(isl.name || '').toUpperCase();
           g.font = 'bold 15px system-ui, sans-serif';

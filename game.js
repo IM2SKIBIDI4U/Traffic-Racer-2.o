@@ -8,8 +8,8 @@ import { net, netConnect, netDisconnect, netPublish, netTick, netRaw, roomKey, s
 import { createWarfare } from './warfare.js?v=27';
 import { cgAudioBlocked, cgOnAudioBlockedChange, cgGameplay, cgLoadingStop, cgStore, cgMidgameAd, cgHappytime, cgUser, cgOnUserChange } from './crazygames.js?v=8';
 import { createPhotographicPipeline } from './photographic.js?v=11';
-import { initPlaneDamage } from './plane-damage.js?v=49';
-import { buildRealAircraftModel, setWebModelListener } from './aircraft-models.js?v=13';
+import { initPlaneDamage } from './plane-damage.js?v=50';
+import { buildRealAircraftModel, setWebModelListener } from './aircraft-models.js?v=14';
 import { bulletHoles } from './bullet-holes.js?v=3';
 import { SPECIAL_ABILITIES, PILOT_RANKS, PILOT_XP_PER_RANK, PLANE_UPGRADE_COSTS, PILOT_CONTRACT_TYPES, PILOT_MISSION_MAX, PILOT_MISSION_SAVE_INTERVAL, PLANES } from './open-sky-data.js?v=1';
 import { createAudioEngine } from './open-sky-audio.js?v=3';
@@ -514,6 +514,11 @@ const skyDome = new THREE.Mesh(
             hdriRaw = texture2D(uHdri, huvFull).rgb;
           }
           gl_FragColor = vec4(min(hdriRaw * 0.86, vec3(4.0)), 1.0);
+          // Haze band: the panorama melts into uHorizon near the horizon, the
+          // same tone the sea fog uses, so the sea and sky meet in one soft
+          // haze instead of a pale stripe across the picture.
+          float hzFull = 1.0 - smoothstep(0.0, 0.085, abs(d.y));
+          gl_FragColor = vec4(mix(gl_FragColor.rgb, uHorizon, hzFull * 0.94), 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
           return;
@@ -616,7 +621,7 @@ const skyDome = new THREE.Mesh(
           float warmBand = (1.0 - smoothstep(0.0, 0.30, abs(h))) * (1.0 - uNight) * 0.10;
           hdriCol = mix(hdriCol, hdriCol * uSunColor * 1.12, warmBand);
           // Soften the join between the panorama and the sea haze.
-          hdriCol = mix(hdriCol, uHorizon * 1.05, (1.0 - smoothstep(0.0, 0.16, abs(h))) * 0.28);
+          hdriCol = mix(hdriCol, uHorizon * 1.05, (1.0 - smoothstep(0.0, 0.16, abs(h))) * 0.78);
           col = mix(col, hdriCol, uHdriMix);
         }
         gl_FragColor = vec4(col, 1.0);
@@ -878,9 +883,9 @@ const FLIGHT = {
   clMax: 1.42,            // clean CLmax
   cd0: 0.030,             // parasitic drag, clean
   inducedK: 0.048,        // induced drag factor
-  gearCd: 0,              // flaps and gear are removed: no drag and no lift change
-  flapCd: 0,              // kept at zero so the old flap code is neutral
-  flapCl: 0,              // kept at zero so the old flap code is neutral
+  gearCd: 0.012,          // landing gear drag
+  flapCd: 0.035,          // flap drag at full deflection
+  flapCl: 0.32,           // extra lift at full flaps: slower, safer approaches
   power: 110000,          // W at the prop shaft (~150 hp)
   propEfficiency: 0.80,
   staticThrust: 3800,     // N at zero airspeed
@@ -8514,6 +8519,7 @@ if (flightModeActive && running && !event.repeat) {
   if (key === ',') { stepFlightTrim(1); return; }
   if (key === '.') { stepFlightTrim(-1); return; }
   if (key === 'x') { event.preventDefault(); triggerSpecialAbility(); return; }
+  if (key === 'z') { event.preventDefault(); cycleFlightFlaps(); return; }
 }
 // Crash-physics throttle: holding Shift spools power up and holding Ctrl pulls
 // it back, using the same powered-throttle path as the ground controls.
@@ -15977,6 +15983,15 @@ function stepFlightTrim(direction) {
   flightManualTrimAt = flightTime;
   showCityHint('TRIM ' + (planeTrim > 0 ? '+' : '') + Math.round(planeTrim * 100), 1100);
 }
+// Flaps: Z steps through 0 / 10 / 20 / 30 degrees. They add lift and drag, so
+// the aircraft can fly a slower, steeper approach and settle onto the strip.
+function cycleFlightFlaps() {
+  if (!flightModeActive || planeGrounded) return planeFlaps;
+  const steps = [0, 1 / 3, 2 / 3, 1];
+  planeFlaps = steps[(steps.findIndex((value) => Math.abs(value - planeFlaps) < 0.05) + 1) % steps.length];
+  showCityHint('FLAPS ' + Math.round(planeFlaps * 30) + '\u00B0', 1100);
+  return planeFlaps;
+}
 
 // Signed bank for held ailerons, clamped inside the stall region so a stalled
 // wing cannot be flown to the bank stop: positive is right.
@@ -16373,13 +16388,17 @@ function updateCityAircraft(dt, stats) {
 
     // --- position: air velocity plus wind ------------------------------------
     const wind = flightWindAt();
-    planeWind = wind;
-    planeVelX = planeTas * Math.cos(planeGamma) * Math.sin(planeHeading) + wind.x;
-    planeVelZ = planeTas * Math.cos(planeGamma) * Math.cos(planeHeading) + wind.z;
+    // Pilot assist calms the wind near the ground, so a crosswind cannot push
+    // the aircraft off the strip in the last seconds of the approach.
+    const windGround = cityGroundHeightAt(rig.position.x, rig.position.z) ?? CITY_SEA_LEVEL;
+    const windFactor = pilotAssist ? THREE.MathUtils.clamp(0.15 + Math.max(0, planeAltitude - windGround) / 130, 0.15, 1) : 1;
+    planeWind = { ...wind, x: wind.x * windFactor, y: wind.y * windFactor, z: wind.z * windFactor };
+    planeVelX = planeTas * Math.cos(planeGamma) * Math.sin(planeHeading) + planeWind.x;
+    planeVelZ = planeTas * Math.cos(planeGamma) * Math.cos(planeHeading) + planeWind.z;
     planeGs = Math.hypot(planeVelX, planeVelZ);
     rig.position.x += planeVelX * dt;
     rig.position.z += planeVelZ * dt;
-    planeAltitude += (planeVerticalSpeed + wind.y) * dt;
+    planeAltitude += (planeVerticalSpeed + planeWind.y) * dt;
     if (arenaModeActive) enforceArenaBarrier(rig, dt);
     const altitudeCeiling = cityGroundCeilingY + ARENA_BARRIER_TOP;
     if (planeAltitude > altitudeCeiling) {
@@ -16401,13 +16420,28 @@ function updateCityAircraft(dt, stats) {
     // of the sea and landed the aircraft there instead of ditching it.
     const overWater = waterY !== null && (groundY === null || waterY > groundY + 0.4);
     const landingY = overWater ? waterY : (groundY ?? citySafeGroundY(rig.position.x, rig.position.z));
-    if (flightAirborneGrace <= 0 && planeAltitude <= landingY + 0.3) {
-      const sink = Math.max(0, -(planeVerticalSpeed + wind.y));
+          // Pilot assist: in the last few metres a gentle flare lifts a slightly
+      // nose-down attitude so the wheels meet the strip first. It never saves a dive.
+      const heightAboveSurface = planeAltitude - landingY;
+      if (pilotAssist && heightAboveSurface < 9 && !overWater && planeAltitude > landingY - 0.4) {
+        // Assist flare: ease the nose up and hold the sink rate near 1 m/s so
+        // the wheels meet the strip softly. It works down to a low hover and
+        // never saves a steep dive or a banked arrival.
+        planePitch = THREE.MathUtils.damp(planePitch, 0.035, 3.2, dt);
+        const safeTas = Math.max(planeTas, 12);
+        const flareGamma = Math.asin(THREE.MathUtils.clamp(-1.4 / safeTas, -0.2, 0));
+        const hoverGamma = Math.asin(THREE.MathUtils.clamp(-0.75 / safeTas, -0.2, 0));
+        if (planeGamma < flareGamma) planeGamma = THREE.MathUtils.damp(planeGamma, flareGamma, 3.0, dt);
+        else if (-planeVerticalSpeed < 0.75) planeGamma = THREE.MathUtils.damp(planeGamma, hoverGamma, 2.0, dt);
+        planeVerticalSpeed = planeTas * Math.sin(planeGamma);
+      }
+      if (flightAirborneGrace <= 0 && planeAltitude <= landingY + 0.3) {
+      const sink = Math.max(0, -(planeVerticalSpeed + planeWind.y));
       if (overWater) {
         // No invisible wall at the waterline: the aircraft goes into the sea.
         // A gentle arrival is a splashdown the pilot can brake from; a fast,
         // banked or nose-down one is a ditching.
-        const ditch = sink > (pilotAssist ? 6.0 : 4.2) || Math.abs(planeRoll) > 0.55 || planePitch < -0.10;
+        const ditch = sink > (pilotAssist ? 8.0 : 6.0) || Math.abs(planeRoll) > 0.60 || planePitch < -0.22;
         if (ditch) { crashCityAircraft('DITCHED IN THE WATER'); return; }
         planeAltitude = landingY + 0.2;
         planeGrounded = true;
@@ -16438,16 +16472,17 @@ function updateCityAircraft(dt, stats) {
       // the tyres is what scrapes a wingtip.
       const sinkFpm = Math.round(sink * 196.85);
       const lateralSpeed = planeVelX * Math.cos(planeHeading) - planeVelZ * Math.sin(planeHeading);
-      const maxTouchdownSink = pilotAssist ? 5.2 : 4.2;
-      const maxTouchdownBank = pilotAssist ? 0.50 : 0.30;
-      const maxTouchdownPitch = pilotAssist ? 0.42 : 0.30;
-      const maxLateral = pilotAssist ? 5.0 : 3.6;
+      const maxTouchdownSink = pilotAssist ? 7.0 : 5.5;
+      const maxTouchdownBank = pilotAssist ? 0.60 : 0.42;
+      const maxTouchdownPitch = pilotAssist ? 0.50 : 0.40;
+      const minTouchdownPitch = pilotAssist ? -0.30 : -0.22;
+      const maxLateral = pilotAssist ? 7.0 : 5.0;
       if (Math.abs(lateralSpeed) > maxLateral) {
         crashCityAircraft('WING STRIKE \u00B7 SIDELOAD');
         return;
       }
       if (sink > maxTouchdownSink || Math.abs(planeRoll) > maxTouchdownBank ||
-          planePitch > maxTouchdownPitch || planePitch < -0.12) {
+          planePitch > maxTouchdownPitch || planePitch < minTouchdownPitch) {
         crashCityAircraft('HARD LANDING');
         return;
       }
@@ -17291,7 +17326,12 @@ function rpdMapData() {
       radius: site.radius || 40, island: !!site.island, airport: !!site.airport
     })),
     airports: [
-      { name: 'REIMAGINED INTL', x: MAIN_AIRPORT_SITE.x, z: MAIN_AIRPORT_SITE.z, heading: MAIN_AIRPORT_SITE.heading, radius: 210, length: 420, width: 45 },
+      // The main runway is centred 140 m along its heading from the airport
+      // anchor and is 280 m long. The chart used to draw it at the anchor with
+      // a 420 m length, so it sat off the baked runway picture in the map.
+      cityAirport
+        ? { name: 'REIMAGINED INTL', x: cityAirport.center.x, z: cityAirport.center.z, heading: cityAirport.heading, radius: 210, length: CITY_AIRPORT_LENGTH, width: CITY_AIRPORT_WIDTH }
+        : { name: 'REIMAGINED INTL', x: MAIN_AIRPORT_SITE.x, z: MAIN_AIRPORT_SITE.z - 140, heading: MAIN_AIRPORT_SITE.heading, radius: 210, length: CITY_AIRPORT_LENGTH, width: CITY_AIRPORT_WIDTH },
       ...cityIntlAirports.map((airport) => ({
         name: airport.name, x: airport.site.x, z: airport.site.z, heading: airport.site.heading,
         radius: 320, length: airport.site.length || 520, width: airport.site.width || 45

@@ -2177,7 +2177,14 @@ function buildWebTemplate(id, scene) {
     if (mat.isMeshStandardMaterial && !mat.userData.rpdTuned) {
       mat.userData.rpdTuned = true;
       if (mat.metalness > 0.6) mat.metalness = 0.6;
-      mat.envMapIntensity = 1.1;
+      mat.envMapIntensity = 1.25;
+      // Give the livery a used-airframe look (paint grain, grime and exhaust
+      // streaks), so the fleet stops looking like clean plastic toys. The
+      // colour is knocked down a little too, so the paint never glows pure white.
+      if (mat.map && mat.map.image) {
+        mat.map = weatheredColorTexture(mat.map);
+        mat.color.multiplyScalar(0.93);
+      }
     }
     const colAttr = o.geometry.attributes.color || null;
     // Some primitives use a vertex-colour material but have no colour data.
@@ -2339,6 +2346,58 @@ function buildWebRig(id, web, proc) {
 // in game.js, or null when the id has no real-aircraft builder (the Visitor).
 // Web models replace the procedural model as soon as they finish loading; the
 // procedural build is the fallback and also supplies the engine metadata.
+// A downloaded model's colour map, rewritten once with paint grain, soft grime
+// patches and thin exhaust streaks. The originals stay untouched; the cache
+// returns the same weathered copy for every airframe that shares a texture.
+const weatheredMapCache = new WeakMap();
+function weatheredColorTexture(source) {
+  if (!source || !source.image || typeof document === 'undefined') return source;
+  if (weatheredMapCache.has(source)) return weatheredMapCache.get(source);
+  const image = source.image;
+  const width = image.width || 0, height = image.height || 0;
+  if (!width || !height) return source;
+  const scale = Math.min(1, 1024 / Math.max(width, height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(2, Math.round(width * scale));
+  canvas.height = Math.max(2, Math.round(height * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return source;
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const w = canvas.width, h = canvas.height;
+  let seed = 9173;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  try {
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const n = (rnd() - 0.5) * 16;
+      d[i] = Math.max(0, Math.min(255, d[i] + n));
+      d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + n));
+      d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + n * 0.9));
+    }
+    ctx.putImageData(img, 0, 0);
+  } catch { /* a tainted canvas just keeps the softer grime pass below */ }
+  for (let i = 0; i < 26; i++) {
+    const x = rnd() * w, y = rnd() * h, r = 12 + rnd() * 60;
+    const blot = ctx.createRadialGradient(x, y, 1, x, y, r);
+    blot.addColorStop(0, 'rgba(58,54,48,' + (0.07 + rnd() * 0.11).toFixed(3) + ')');
+    blot.addColorStop(1, 'rgba(58,54,48,0)');
+    ctx.fillStyle = blot; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  for (let i = 0; i < 18; i++) {
+    const x = rnd() * w, y = rnd() * h, len = 20 + rnd() * 90;
+    const grad = ctx.createLinearGradient(x, y, x + len * 0.2, y + len);
+    grad.addColorStop(0, 'rgba(40,38,34,' + (0.10 + rnd() * 0.13).toFixed(3) + ')');
+    grad.addColorStop(1, 'rgba(40,38,34,0)');
+    ctx.fillStyle = grad; ctx.fillRect(x, y, 2 + rnd() * 4, len);
+  }
+  const texture = source.clone();
+  texture.image = canvas;
+  texture.needsUpdate = true;
+  weatheredMapCache.set(source, texture);
+  return texture;
+}
+
 export function buildRealAircraftModel(options = {}) {
   const id = options.id || options.aircraftId || null;
   const builder = id ? BUILDERS[id] : null;
